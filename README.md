@@ -85,7 +85,7 @@ disappears from the cluster.
 
 The scaling logic is Karpenter's, linked as a library and unchanged: which
 pods are waiting, what would fit them, when a node is empty, when one is dead.
-The code in [`karpenter-external/`](karpenter-external/) only answers what Karpenter asks a
+The code in [`src/`](src/) only answers what Karpenter asks a
 cloud: which machine types exist and what they cost, rent this one, release
 that one.
 
@@ -127,7 +127,7 @@ spec:
   limits: {nvidia.com/gpu: "1"}
 ```
 
-(Shortened; the full ones are in [`karpenter-external/examples/`](karpenter-external/examples/).)
+(Shortened; the full ones are in [`src/examples/`](src/examples/).)
 
 Of the machine types a pool allows and the pending pods fit on, the
 **cheapest in stock** is rented, across every account and region the
@@ -271,23 +271,23 @@ cluster's (a tag, or a name).
 What is *not* cheap is getting an account with GPU capacity actually approved
 and enough credit to test against. That, not the code, is why there are two.
 
-See [`karpenter-external/pkg/providers/providers.go`](karpenter-external/pkg/providers/providers.go)
+See [`src/pkg/providers/providers.go`](src/pkg/providers/providers.go)
 for what a provider has to implement.
 
 ## Layout
 
 ```
-karpenter-external/                  the controller: Karpenter core plus the provider, the joiner, cloud-init
-charts/karpenter-external/  its Helm chart, with the ExternalNodeClass and ProviderAccount CRDs
-liqo-values/                Liqo values for the hub
-experiment/                 terraform + Makefile to try it on a fresh AWS account
-docs/                       how it got here: the plan, and what each live run showed
+src/                               the controller: Karpenter core plus the provider, the joiner, cloud-init
+charts/external-node-autoscaler/   its Helm chart, with the ExternalNodeClass and ProviderAccount CRDs
+liqo-values/                       Liqo values for the hub
+experiment/                        terraform + Makefile to try it on a fresh AWS account
+docs/                              how it got here: the plan, and what each live run showed
 ```
 
-`karpenter-external`, `charts` and `liqo-values` are the solution. `experiment` is the
+`src`, `charts` and `liqo-values` are the solution. `experiment` is the
 harness that stands up a cluster to run it on — see
 [`experiment/README.md`](experiment/README.md) to get started, and
-[`karpenter-external/README.md`](karpenter-external/README.md) for installing it on a cluster
+[`src/README.md`](src/README.md) for installing it on a cluster
 you already have.
 
 ## How a machine joins
@@ -332,7 +332,7 @@ What is not there:
 
 MIT — see [LICENSE](LICENSE). That covers the controller, the chart and the
 terraform, which are original work with two small exceptions: the start-up
-wiring in `karpenter-external/cmd/controller/main.go` and the ClusterRole in
+wiring in `src/cmd/controller/main.go` and the ClusterRole in
 the chart are adapted from Karpenter's own example provider. Those two say so
 at the top and remain under Apache-2.0.
 

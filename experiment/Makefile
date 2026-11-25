@@ -14,8 +14,8 @@ SHELL := /bin/bash
 TF_DIR              ?= terraform
 # The solution: the controller, its chart, and the Liqo values. Outside
 # experiment/ because they are what is being demonstrated, not the harness.
-KARPENTER_DIR       ?= ../karpenter-external
-KARPENTER_CHART     ?= ../charts/karpenter-external
+AUTOSCALER_DIR      ?= ../src
+AUTOSCALER_CHART    ?= ../charts/external-node-autoscaler
 LIQO_VALUES         ?= ../liqo-values/values-eks.yaml
 # The demo workload. Lives here because it exists only to generate demand.
 INFERENCE_CHART     ?= charts/inference
@@ -38,19 +38,19 @@ INFERENCE_NS        ?= inference
 # ALB-backed Ingress by it.
 GATEWAY_NS          ?= inference-gw
 
-# Karpenter with our provider (../karpenter-external), run from the working tree: the
+# Karpenter with our provider (../src), run from the working tree: the
 # image is built here and pushed to the ECR repository terraform creates, so
 # a change can be tried before it is committed or published.
-KARPENTER_NS        ?= karpenter-external
-KARPENTER_TAG       ?= dev
+AUTOSCALER_NS       ?= external-node-autoscaler
+AUTOSCALER_TAG      ?= dev
 # Karpenter's feature gates. Empty keeps the chart's default, NodeRepair=true.
 KARPENTER_GATES     ?=
 # "skip" leaves NodePool/NodeClaim CRDs alone, for a hub that already runs
 # another Karpenter.
 KARPENTER_CORE_CRDS ?= install
 
-# AWS's own Karpenter, to run karpenter-external beside it. MUST be the version
-# of sigs.k8s.io/karpenter in ../karpenter-external/go.mod: the two share the NodePool
+# AWS's own Karpenter, to run external-node-autoscaler beside it. MUST be the version
+# of sigs.k8s.io/karpenter in ../src/go.mod: the two share the NodePool
 # and NodeClaim CRDs, and this chart is what installs them.
 AWS_KARPENTER_VERSION ?= 1.15.1
 
@@ -111,7 +111,7 @@ help: ## Show this help
 ################################################################################
 
 .PHONY: up
-up: preflight tf-apply kubeconfig kube-proxy-fence liqo-install alb-controller karpenter-image karpenter next-steps ## Full create: terraform -> liqo -> build, push and install Karpenter
+up: preflight tf-apply kubeconfig kube-proxy-fence liqo-install alb-controller autoscaler-image autoscaler next-steps ## Full create: terraform -> liqo -> build, push and install the autoscaler
 
 .PHONY: preflight
 preflight: ## Verify the toolchain and the liqoctl/chart version lock
@@ -238,7 +238,7 @@ inference: ## Install/upgrade the offloaded namespace + vLLM
 	  --namespace $(INFERENCE_NS) --create-namespace
 
 ################################################################################
-# karpenter
+# external-node-autoscaler (our controller, built on Karpenter)
 ################################################################################
 
 .PHONY: hub-context
@@ -254,29 +254,29 @@ hub-context:
 	  *) echo "kubectl context is '$$ctx', not the hub '$$cluster'. Run 'make kubeconfig' first."; exit 1 ;; \
 	esac
 
-.PHONY: karpenter-image
-karpenter-image: ## Build karpenter-external from the working tree and push it to ECR
-	@repo="$(call tf_out,karpenter_image_repository)"; \
+.PHONY: autoscaler-image
+autoscaler-image: ## Build external-node-autoscaler from the working tree and push it to ECR
+	@repo="$(call tf_out,autoscaler_image_repository)"; \
 	region="$(call tf_out,region)"; \
-	[ -n "$$repo" ] || { $(call tf_explain,karpenter_image_repository); }; \
+	[ -n "$$repo" ] || { $(call tf_explain,autoscaler_image_repository); }; \
 	aws ecr get-login-password --region "$$region" \
 	  | docker login --username AWS --password-stdin "$${repo%%/*}"; \
 	docker build --platform linux/amd64 --build-arg LIQO_VERSION=$(LIQO_VERSION) \
-	  -t "$$repo:$(KARPENTER_TAG)" $(KARPENTER_DIR); \
-	docker push "$$repo:$(KARPENTER_TAG)"
+	  -t "$$repo:$(AUTOSCALER_TAG)" $(AUTOSCALER_DIR); \
+	docker push "$$repo:$(AUTOSCALER_TAG)"
 
-.PHONY: karpenter
-karpenter: hub-context ## Install/upgrade karpenter-external from the ECR image
-	$(MAKE) -C $(KARPENTER_DIR) crds CONTEXT="$$(kubectl config current-context)" CORE_CRDS=$(KARPENTER_CORE_CRDS)
-	@repo="$(call tf_out,karpenter_image_repository)"; \
+.PHONY: autoscaler
+autoscaler: hub-context ## Install/upgrade external-node-autoscaler from the ECR image
+	$(MAKE) -C $(AUTOSCALER_DIR) crds CONTEXT="$$(kubectl config current-context)" CORE_CRDS=$(KARPENTER_CORE_CRDS)
+	@repo="$(call tf_out,autoscaler_image_repository)"; \
 	cluster="$(call tf_out,cluster_name)"; \
 	egress="$(call tf_out,hub_egress_ips)"; \
-	[ -n "$$repo" ] || { $(call tf_explain,karpenter_image_repository); }; \
-	kubectl create namespace $(KARPENTER_NS) --dry-run=client -o yaml | kubectl apply -f - >/dev/null; \
-	helm upgrade --install karpenter-external $(KARPENTER_CHART) \
-	  --namespace $(KARPENTER_NS) \
+	[ -n "$$repo" ] || { $(call tf_explain,autoscaler_image_repository); }; \
+	kubectl create namespace $(AUTOSCALER_NS) --dry-run=client -o yaml | kubectl apply -f - >/dev/null; \
+	helm upgrade --install external-node-autoscaler $(AUTOSCALER_CHART) \
+	  --namespace $(AUTOSCALER_NS) \
 	  --set-string image.repository="$$repo" \
-	  --set-string image.tag="$(KARPENTER_TAG)" \
+	  --set-string image.tag="$(AUTOSCALER_TAG)" \
 	  --set-string config.clusterName="$$cluster" \
 	  --set-string config.liqoVersion="$(LIQO_VERSION)" \
 	  --set-string config.liqoNamespace="$(LIQO_NAMESPACE)" \
@@ -284,23 +284,23 @@ karpenter: hub-context ## Install/upgrade karpenter-external from the ECR image
 	  $(if $(KARPENTER_GATES),--set-string config.featureGates="$(KARPENTER_GATES)")
 	@# The tag is reused on every build, so an unchanged release would keep
 	@# running the old image. Restarting makes it pull.
-	kubectl -n $(KARPENTER_NS) rollout restart deployment -l app.kubernetes.io/instance=karpenter-external
-	kubectl -n $(KARPENTER_NS) rollout status deployment -l app.kubernetes.io/instance=karpenter-external --timeout=180s
+	kubectl -n $(AUTOSCALER_NS) rollout restart deployment -l app.kubernetes.io/instance=external-node-autoscaler
+	kubectl -n $(AUTOSCALER_NS) rollout status deployment -l app.kubernetes.io/instance=external-node-autoscaler --timeout=180s
 	@echo ""
 	@echo "Next: the checklist under 'First live run' in ../docs/karpenter-migration-plan.md"
 	@echo "  # once: a Secret with the provider's keys, then the account that names it"
-	@echo "  kubectl -n $(KARPENTER_NS) create secret generic vultr-creds --from-literal=VULTR_API_KEY=..."
-	@echo "  kubectl apply -f $(KARPENTER_DIR)/examples/accounts.yaml   # edit first"
+	@echo "  kubectl -n $(AUTOSCALER_NS) create secret generic vultr-creds --from-literal=VULTR_API_KEY=..."
+	@echo "  kubectl apply -f $(AUTOSCALER_DIR)/examples/accounts.yaml   # edit first"
 	@echo "  kubectl get provideraccounts                               # READY must be True"
-	@echo "  kubectl apply -f $(KARPENTER_DIR)/examples/cpu-pool.yaml"
+	@echo "  kubectl apply -f $(AUTOSCALER_DIR)/examples/cpu-pool.yaml"
 	@echo "  kubectl get externalnodeclasses,nodepools"
 	@echo "  make test-cpu"
-	@echo "  kubectl -n $(KARPENTER_NS) logs -f deploy/karpenter-external"
+	@echo "  kubectl -n $(AUTOSCALER_NS) logs -f deploy/external-node-autoscaler"
 
 .PHONY: aws-karpenter
 aws-karpenter: hub-context ## Install AWS's Karpenter beside ours. Needs `aws_karpenter = true` in terraform.tfvars
-	@# Brings Karpenter's own CRDs, so install karpenter-external after it with
-	@#   make karpenter KARPENTER_CORE_CRDS=skip
+	@# Brings Karpenter's own CRDs, so install external-node-autoscaler after it with
+	@#   make autoscaler KARPENTER_CORE_CRDS=skip
 	@# It rents nothing by being here: it acts only on NodePools that name an
 	@# EC2NodeClass, and ours only on those naming an ExternalNodeClass.
 	@#
@@ -329,23 +329,23 @@ next-steps: ## Print the manual steps that remain
 	@echo " Hub is up, and Karpenter is running on it. It rents nothing yet."
 	@echo "══════════════════════════════════════════════════════════════════════"
 	@echo ""
-	@echo " 1. PROVIDER KEYS, as Secrets in $(KARPENTER_NS) (nothing secret lives"
+	@echo " 1. PROVIDER KEYS, as Secrets in $(AUTOSCALER_NS) (nothing secret lives"
 	@echo "    in this repo). One per account you rent from:"
-	@echo "      kubectl -n $(KARPENTER_NS) create secret generic vultr-creds \\"
+	@echo "      kubectl -n $(AUTOSCALER_NS) create secret generic vultr-creds \\"
 	@echo "        --from-literal=VULTR_API_KEY=..."
-	@echo "      kubectl -n $(KARPENTER_NS) create secret generic ovh-creds \\"
+	@echo "      kubectl -n $(AUTOSCALER_NS) create secret generic ovh-creds \\"
 	@echo "        --from-literal=OVH_APPLICATION_KEY=... \\"
 	@echo "        --from-literal=OVH_APPLICATION_SECRET=... \\"
 	@echo "        --from-literal=OVH_CONSUMER_KEY=..."
 	@echo ""
 	@echo " 2. THE ACCOUNTS that name them (edit a copy first; accounts.local.yaml"
 	@echo "    is gitignored):"
-	@echo "      kubectl apply -f $(KARPENTER_DIR)/examples/accounts.yaml"
+	@echo "      kubectl apply -f $(AUTOSCALER_DIR)/examples/accounts.yaml"
 	@echo "      kubectl get provideraccounts          # READY must be True"
 	@echo ""
 	@echo " 3. POOLS. The two the test targets below select:"
-	@echo "      kubectl apply -f $(KARPENTER_DIR)/examples/ovh-cpu-pool.yaml   # cpu-dryrun"
-	@echo "      kubectl apply -f $(KARPENTER_DIR)/examples/gpu-pool.yaml       # gpu"
+	@echo "      kubectl apply -f $(AUTOSCALER_DIR)/examples/ovh-cpu-pool.yaml   # cpu-dryrun"
+	@echo "      kubectl apply -f $(AUTOSCALER_DIR)/examples/gpu-pool.yaml       # gpu"
 	@echo "      kubectl get externalnodeclasses,nodepools"
 	@echo ""
 	@echo " 4. DEMAND:"
@@ -354,7 +354,7 @@ next-steps: ## Print the manual steps that remain
 	@echo "      make test-cleanup"
 	@echo ""
 	@echo " WATCH:"
-	@echo "      kubectl -n $(KARPENTER_NS) logs -f deploy/karpenter-external"
+	@echo "      kubectl -n $(AUTOSCALER_NS) logs -f deploy/external-node-autoscaler"
 	@echo "      kubectl get nodeclaims -w"
 	@echo "      kubectl get nodes -l liqo.io/type=virtual-node -L karpenter.sh/nodepool"
 	@echo ""
@@ -409,7 +409,7 @@ drain: ## Remove demand and let Karpenter release rented machines before the hub
 uninstall-charts: ## helm uninstall the in-cluster charts (best effort)
 	@echo "== uninstalling charts =="
 	@helm uninstall inference --namespace $(INFERENCE_NS) 2>/dev/null || true
-	@helm uninstall karpenter-external --namespace $(KARPENTER_NS) 2>/dev/null || true
+	@helm uninstall external-node-autoscaler --namespace $(AUTOSCALER_NS) 2>/dev/null || true
 	@# AWS's own Karpenter, when `make aws-karpenter` put it there.
 	@helm uninstall karpenter --namespace kube-system 2>/dev/null || true
 	@# Only the aws-load-balancer-controller can delete the ALB behind this
@@ -425,7 +425,7 @@ uninstall-charts: ## helm uninstall the in-cluster charts (best effort)
 	fi
 	@kubectl delete namespace $(GATEWAY_NS) --ignore-not-found --timeout=120s 2>/dev/null || true
 	@kubectl delete namespace $(INFERENCE_NS) --ignore-not-found --timeout=120s 2>/dev/null || true
-	@kubectl delete namespace $(KARPENTER_NS) --ignore-not-found --timeout=120s 2>/dev/null || true
+	@kubectl delete namespace $(AUTOSCALER_NS) --ignore-not-found --timeout=120s 2>/dev/null || true
 
 .PHONY: liqo-uninstall
 liqo-uninstall: ## Unpeer then remove Liqo (best effort)
@@ -489,7 +489,7 @@ test-cpu: ## Apply the inference chart CPU-only: a machine gets rented, no GPU. 
 	  --set cpu.replicas=$(CPU_REPLICAS)
 	@echo ""
 	@echo "Watch it work:"
-	@echo "  kubectl -n $(KARPENTER_NS) logs -f deploy/karpenter-external"
+	@echo "  kubectl -n $(AUTOSCALER_NS) logs -f deploy/external-node-autoscaler"
 	@echo "  kubectl -n $(INFERENCE_NS) get pods -l app=cpu-demand -w"
 	@echo "  kubectl get nodeclaims -w"
 	@echo "  kubectl get nodes -l liqo.io/type=virtual-node -L karpenter.sh/nodepool"
@@ -521,7 +521,7 @@ test-gpu: ## Apply the inference chart: vLLM asks for a GPU and one gets rented.
 	  --set cpu.enabled=false
 	@echo ""
 	@echo "Watch it work:"
-	@echo "  kubectl -n $(KARPENTER_NS) logs -f deploy/karpenter-external"
+	@echo "  kubectl -n $(AUTOSCALER_NS) logs -f deploy/external-node-autoscaler"
 	@echo "  kubectl -n $(INFERENCE_NS) get pods -w"
 	@echo "  kubectl get nodeclaims -w"
 	@echo "  kubectl get nodes -l liqo.io/type=virtual-node -L karpenter.sh/nodepool"

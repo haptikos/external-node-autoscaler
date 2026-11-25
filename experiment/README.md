@@ -5,7 +5,7 @@ pre-existing VPC, cluster, registry or state. Terraform builds the hub, Helm
 installs Karpenter with this repo's provider, and a throwaway workload
 generates the demand that makes it rent machines.
 
-Nothing here is part of the solution. `../karpenter-external`, `../charts` and
+Nothing here is part of the solution. `../src`, `../charts` and
 `../liqo-values` are; this directory is the harness that runs them.
 
 ```
@@ -40,7 +40,7 @@ value has a working default.
 ## Create and destroy
 
 ```bash
-make up      # terraform -> kubeconfig -> liqo -> build + push the image -> install Karpenter
+make up      # terraform -> kubeconfig -> liqo -> build + push the image -> install the autoscaler
 make down    # release rented machines, then tear the hub down
 ```
 
@@ -50,23 +50,23 @@ resumes, and `down` never fails on things that are already gone.
 `make up` builds the controller from your working tree and keeps the image in
 an ECR repository terraform creates next to the hub, so a change can be tried
 before it is committed or published. After a code change:
-`make karpenter-image karpenter`.
+`make autoscaler-image autoscaler`.
 
 The hub then rents nothing until it is told where from. `make up` ends by
 printing these steps:
 
 ```bash
-kubectl -n karpenter-external create secret generic vultr-creds \
+kubectl -n external-node-autoscaler create secret generic vultr-creds \
   --from-literal=VULTR_API_KEY=...
-kubectl apply -f ../karpenter-external/examples/accounts.yaml   # edit first
+kubectl apply -f ../src/examples/accounts.yaml   # edit first
 kubectl get provideraccounts                           # READY must be True
-kubectl apply -f ../karpenter-external/examples/ovh-cpu-pool.yaml
-kubectl apply -f ../karpenter-external/examples/gpu-pool.yaml
+kubectl apply -f ../src/examples/ovh-cpu-pool.yaml
+kubectl apply -f ../src/examples/gpu-pool.yaml
 ```
 
 Accounts and their keys are objects in the cluster, not install settings:
-adding or fixing one needs no `make karpenter` and no restart. See "Accounts"
-in `../karpenter-external/README.md`. A copy of `accounts.yaml` named
+adding or fixing one needs no `make autoscaler` and no restart. See "Accounts"
+in `../src/README.md`. A copy of `accounts.yaml` named
 `accounts.local.yaml` is gitignored, for the one with your project id in it.
 
 **Order is not negotiable in `down`.** It drains first, because Karpenter is
@@ -81,7 +81,7 @@ the NodePools and waiting for their NodeClaims to go.
 | --- | --- | --- |
 | `KARPENTER_GATES` | empty | Replaces the chart's feature gates, which default to `NodeRepair=true` |
 | `KARPENTER_CORE_CRDS` | `install` | `skip` leaves NodePool and NodeClaim CRDs alone, for a hub that already runs another Karpenter |
-| `KARPENTER_TAG` | `dev` | Image tag, overwritten on every build |
+| `AUTOSCALER_TAG` | `dev` | Image tag, overwritten on every build |
 
 ### Beside AWS's own Karpenter
 
@@ -93,12 +93,12 @@ hub where ours is not installed yet:
 echo 'aws_karpenter = true' >> terraform/terraform.tfvars
 make tf-apply                               # its IAM role and queue
 make aws-karpenter                          # its chart, which brings the shared CRDs
-make karpenter KARPENTER_CORE_CRDS=skip     # ours, leaving those CRDs alone
+make autoscaler KARPENTER_CORE_CRDS=skip    # ours, leaving those CRDs alone
 ```
 
 Keep passing `KARPENTER_CORE_CRDS=skip` on such a hub. AWS's Karpenter must be
-the version `../karpenter-external/go.mod` names (`AWS_KARPENTER_VERSION`). Events from
-ours come from `karpenter-external`; AWS's are from `karpenter`.
+the version `../src/go.mod` names (`AWS_KARPENTER_VERSION`). Events from
+ours come from `external-node-autoscaler`; AWS's are from `karpenter`.
 
 ## Trying it
 

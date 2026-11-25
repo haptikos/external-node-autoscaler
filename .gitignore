@@ -1,7 +1,7 @@
-# --- the controller (karpenter-external/) -----------------------------------
+# --- the controller (src/) -----------------------------------
 
-# `make build` output. Also in karpenter-external/.gitignore, for whoever works there.
-karpenter-external/bin/
+# `make build` output. Also in src/.gitignore, for whoever works there.
+src/bin/
 # `helm package` output, when a chart is packaged by hand the way CI does it.
 /build/
 *.tgz

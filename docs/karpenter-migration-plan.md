@@ -234,11 +234,11 @@ timing fails, the fix is a pre-baked image (Step 5), not a redesign.
 
 ### Step 1 — Skeleton binary, CRD, chart (2–3 days)
 
-- New Go module `karpenter-external/` in this repo, from the kwok copy.
+- New Go module `src/` in this repo, from the kwok copy.
 - `ExternalNodeClass` CRD, minimal: one provider section (Vultr: region,
   `osId`), `gpu`, `sshKeys`. Schema validation in the CRD.
 - NodeClass status controller that sets `Ready`.
-- Chart `charts/karpenter-external/`; image carries the `liqoctl` binary and
+- Chart `charts/external-node-autoscaler/`; image carries the `liqoctl` binary and
   Liqo's license, as the current image does.
 - CI job alongside the existing two workflows.
 
@@ -611,7 +611,7 @@ and by the leaked-machine check, so it cannot block the others. One that
 NodeClaims are rented from still fails `List` as a whole, because Karpenter
 deletes NodeClaims it does not find there.
 
-Run on the hub, 2026-11-11 (`karpenter-external/examples/multi-pool.yaml`: OVH
+Run on the hub, 2026-11-11 (`src/examples/multi-pool.yaml`: OVH
 `GRA11`, OVH `SBG5`, Vultr `ewr`, three pods): all three places rented
 within 15 seconds; a pod pinned by zone landed in `SBG5`, one pinned by
 provider and zone in `GRA11`; every machine was a Ready virtual node about
@@ -672,25 +672,36 @@ Exit: changing the image in the NodeClass replaces machines one by one.
 
 **Done 2026-11-14, before Step 6**, which is the next stage.
 
-- The module's folder was renamed from `karpenter/` to `karpenter-external/`
-  the same day, to match the chart, image and namespace and to stop it
-  reading as a copy of upstream Karpenter. The Go module path changed with
-  it. Paths earlier in this document are written the new way.
+- Naming, settled 2026-11-25. The Go module was first written in
+  `karpenter/`, then renamed `karpenter-external/` along with the chart,
+  image, namespace and release. That overstated it: this is still the
+  external-node-autoscaler, which uses Karpenter for the scheduling and
+  Karpenter's custom-provider format, not a variant of Karpenter. So the
+  project keeps its own name everywhere it is named — module in `src/`
+  (`github.com/haptikos/external-node-autoscaler/src`), chart
+  `charts/external-node-autoscaler/`, image, namespace, Helm release, app
+  name, workflow and tag lines — and "Karpenter" is left only where Karpenter
+  itself is meant (its CRDs, feature gates, AWS's Karpenter, this plan).
+  Paths earlier in this document are written the new way, so `src/` there
+  means the Go module unless it says Python.
 
-- `src/`, `charts/external-node-autoscaler/` and the workflow that released
-  the Python image are deleted. `pkg/bootstrap/provision.sh` is now the only
-  copy of the script, and the test that compared the two is gone with it.
+- The Python operator that lived in `src/`, its chart in
+  `charts/external-node-autoscaler/` and the workflow that released the
+  Python image are replaced by the Go ones under the same names.
+  `pkg/bootstrap/provision.sh` is now the only copy of the script, and the
+  test that compared the two is gone with it.
 - `make up` in `experiment/` is the Karpenter path (it was `make
   up-karpenter`): build, push to ECR, install. It no longer installs the
   inference chart, whose defaults would rent a GPU as soon as a pool exists;
   `make test-cpu` and `make test-gpu` do that. `make down` drains by deleting
   NodePools.
-- Releases: `.github/workflows/karpenter.yml` tests, builds and releases the
-  image as `ghcr.io/<repo>/karpenter-external` on its own tag line,
-  `karpenter-v*`, then calls `chart.yml`, which publishes
-  `charts/karpenter-external` as `karpenter-chart-v*`. The Python operator's
-  `autoscaler-v*` and `chart-v*` tags, images and charts are left as they
-  are. Neither workflow has run yet: nothing is committed.
+- Releases: `.github/workflows/external-node-autoscaler.yml` tests, builds
+  and releases the image as `ghcr.io/<repo>`, continuing the Python
+  operator's `autoscaler-v*` tag line (0.1.0 is the Python one), then calls
+  `chart.yml`, which publishes `charts/external-node-autoscaler` on the
+  `chart-v*` line. Neither workflow has run yet. With no `feat:` commit
+  since 0.1.0 the automatic bump is a patch; release the rewrite as 0.2.0
+  with a manual `minor` run or a `feat:` commit.
 - `README.md` describes Karpenter. Its demo recordings are still the Python
   operator's, and say so.
 - `src/docs/scaling.md` went with `src/`: what it described (packing, pool
@@ -728,7 +739,7 @@ Also since Step 5, all on the EKS hub (2026-11-12):
 - **Beside AWS's Karpenter 1.15.1**: its chart installed the shared CRDs,
   ours was installed with `CORE_CRDS=skip`, both ran. With a `t4g.small` pool
   of its own and our pod pending, it created nothing and ours rented. Events
-  from ours now come from `karpenter-external`.
+  from ours now come from `external-node-autoscaler`.
 - The A16 at Vultr (`vcg-a16-6c-60g-16vram`) is counted as one GPU by a table
   entry, because Vultr's plan list gives no count. Unconfirmed on a real
   node: the account's fee limit stopped the test.

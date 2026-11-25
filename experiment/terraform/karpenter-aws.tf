@@ -1,4 +1,4 @@
-# AWS's own Karpenter on the hub, next to karpenter-external. Off by default:
+# AWS's own Karpenter on the hub, next to external-node-autoscaler. Off by default:
 # the hub does not need it. It is here to show the two running side by side,
 # each renting only for the NodePools that name its own kind of NodeClass.
 #
@@ -7,7 +7,7 @@ variable "aws_karpenter" {
   description = <<-EOT
     Create what AWS's Karpenter needs on the hub: its controller role (through
     Pod Identity), a role for the nodes it would launch, and the interruption
-    queue. Only for testing karpenter-external beside it.
+    queue. Only for testing external-node-autoscaler beside it.
   EOT
   type        = bool
   default     = false

@@ -1,20 +1,20 @@
-# Lint, render and publish charts/karpenter-external as an OCI chart in GHCR.
-name: karpenter-external-chart
+# Lint, render and publish charts/external-node-autoscaler as an OCI chart in GHCR.
+name: external-node-autoscaler-chart
 
 on:
   push:
     branches: [main]
     paths:
-      - 'charts/karpenter-external/**'
+      - 'charts/external-node-autoscaler/**'
       - '.github/workflows/chart.yml'
   pull_request:
     paths:
-      - 'charts/karpenter-external/**'
+      - 'charts/external-node-autoscaler/**'
       - '.github/workflows/chart.yml'
   workflow_call:
     inputs:
       app-version:
-        description: 'Image version this chart should default to. Falls back to the newest karpenter-v* tag.'
+        description: 'Image version this chart should default to. Falls back to the newest autoscaler-v* tag.'
         required: false
         type: string
   workflow_dispatch:
@@ -27,12 +27,12 @@ on:
         options: [auto, patch, minor, major]
 
 concurrency:
-  group: karpenter-external-chart-${{ github.ref }}
+  group: external-node-autoscaler-chart-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
-  RELEASE_PATHS: 'charts/karpenter-external .github/workflows/chart.yml'
-  IMAGE: ghcr.io/${{ github.repository }}/karpenter-external
+  RELEASE_PATHS: 'charts/external-node-autoscaler .github/workflows/chart.yml'
+  IMAGE: ghcr.io/${{ github.repository }}
   CHART_REGISTRY: oci://ghcr.io/${{ github.repository }}/charts
   HELM_VERSION: v3.16.4
 
@@ -46,14 +46,14 @@ jobs:
           version: ${{ env.HELM_VERSION }}
 
       - name: Lint
-        run: helm lint charts/karpenter-external --set-string image.repository=example.invalid/x --set-string config.clusterName=ci
+        run: helm lint charts/external-node-autoscaler --set-string image.repository=example.invalid/x --set-string config.clusterName=ci
 
       - name: Render
         run: |
           set -eu
           render() {
             echo "--- helm template $*"
-            helm template ke charts/karpenter-external --set-string image.repository=example.invalid/x --set-string config.clusterName=ci "$@" >/dev/null
+            helm template ke charts/external-node-autoscaler --set-string image.repository=example.invalid/x --set-string config.clusterName=ci "$@" >/dev/null
           }
           render
           render --set rbac.create=false --set serviceAccount.create=false
@@ -83,7 +83,7 @@ jobs:
           if [ -n "$before" ] && [ "$before" != "0000000000000000000000000000000000000000" ] \
              && git cat-file -e "$before^{commit}" 2>/dev/null; then
             if git diff --name-only "$before" '${{ github.sha }}' \
-                 | grep -qE '^(karpenter-external/|\.github/workflows/karpenter\.yml$)'; then
+                 | grep -qE '^(src/|\.github/workflows/external-node-autoscaler\.yml$)'; then
               skip=true
               echo "the image workflow runs for this push — it will publish the chart"
             fi
@@ -106,21 +106,20 @@ jobs:
           set -euo pipefail
           # Scoped to the chart, so a controller-only `feat:` does not bump the
           # chart's minor — and a chart-only one does not bump the controller's.
-          # Its own tag line, karpenter-chart-v*: the Python operator's chart
-          # was released as chart-v*, and those stay as they are.
-          .github/scripts/next-version.sh karpenter-chart '${{ inputs.bump }}' \
+          # Continues the chart-v* tag line the Python operator's chart started.
+          .github/scripts/next-version.sh chart '${{ inputs.bump }}' \
             $RELEASE_PATHS | tee -a "$GITHUB_OUTPUT"
 
           # The caller passes the image it just released. Standing alone, the
           # newest released image is the right default; with no image released
           # at all there is nothing installable to point at, so stop.
           app="$APP_VERSION_INPUT"
-          [ -n "$app" ] || app=$(git tag -l 'karpenter-v*' \
-            | sed -nE 's/^karpenter-v([0-9]+\.[0-9]+\.[0-9]+)$/\1/p' \
+          [ -n "$app" ] || app=$(git tag -l 'autoscaler-v*' \
+            | sed -nE 's/^autoscaler-v([0-9]+\.[0-9]+\.[0-9]+)$/\1/p' \
             | sort -V | tail -n1)
           if [ -z "$app" ]; then
-            echo "no karpenter-v* release yet — nothing to point image.tag at." >&2
-            echo "Push a change under karpenter-external/ first." >&2
+            echo "no autoscaler-v* release yet — nothing to point image.tag at." >&2
+            echo "Push a change under src/ first." >&2
             exit 1
           fi
           echo "app=$app" >> "$GITHUB_OUTPUT"
@@ -135,8 +134,8 @@ jobs:
         run: |
           set -eu
           rm -rf build && mkdir -p build
-          cp -R charts/karpenter-external build/karpenter-external
-          python3 - "build/karpenter-external/values.yaml" <<'PY'
+          cp -R charts/external-node-autoscaler build/external-node-autoscaler
+          python3 - "build/external-node-autoscaler/values.yaml" <<'PY'
           import os, re, sys
 
           path = sys.argv[1]
@@ -147,10 +146,10 @@ jobs:
           note = (
               "  # Stamped by CI when this chart was packaged: the controller image\n"
               "  # built from the same release. In a git checkout these are empty and\n"
-              "  # you build the image from karpenter-external/Dockerfile yourself.\n"
+              "  # you build the image from src/Dockerfile yourself.\n"
           )
           subs = [
-              (r'^  # Built from karpenter-external/Dockerfile\. Required\.\n', note),
+              (r'^  # Built from src/Dockerfile\. Required\.\n', note),
               (r'^  repository: ""$', f"  repository: {image}"),
               (r'^  tag: latest$', f'  tag: "{app}"'),
           ]
@@ -163,11 +162,11 @@ jobs:
           print("stamped image.repository and image.tag")
           PY
 
-          helm package build/karpenter-external \
+          helm package build/external-node-autoscaler \
             --version "$VERSION" --app-version "$APP" --destination build
 
-          helm template ke "build/karpenter-external-$VERSION.tgz" --set-string config.clusterName=ci >/dev/null
-          echo "tgz=build/karpenter-external-$VERSION.tgz" >> "$GITHUB_OUTPUT"
+          helm template ke "build/external-node-autoscaler-$VERSION.tgz" --set-string config.clusterName=ci >/dev/null
+          echo "tgz=build/external-node-autoscaler-$VERSION.tgz" >> "$GITHUB_OUTPUT"
 
       - name: Push to GHCR
         if: steps.gate.outputs.skip != 'true'
@@ -190,18 +189,18 @@ jobs:
           git tag "$TAG" '${{ github.sha }}'
           git push origin "$TAG"
 
-          [ "$PREV" = none ] && range="" || range="karpenter-chart-v$PREV..HEAD"
+          [ "$PREV" = none ] && range="" || range="chart-v$PREV..HEAD"
           {
             echo "Chart \`$VERSION\`, defaulting to controller image \`$APP\`."
             echo
             echo '```'
-            echo "helm install karpenter-external \\"
-            echo "  ${CHART_REGISTRY}/karpenter-external --version ${VERSION} \\"
-            echo "  --namespace karpenter-external --create-namespace"
+            echo "helm install external-node-autoscaler \\"
+            echo "  ${CHART_REGISTRY}/external-node-autoscaler --version ${VERSION} \\"
+            echo "  --namespace external-node-autoscaler --create-namespace"
             echo '```'
             echo
             echo "Karpenter's own CRDs are not in the chart and must be there first;"
-            echo "see \`karpenter-external/README.md\`, \"Use\"."
+            echo "see \`src/README.md\`, \"Use\"."
             echo
             echo "### Changes"
             echo
@@ -209,7 +208,7 @@ jobs:
           } > chart-notes.md
           # Type FIRST. GitHub's release sidebar truncates from the right, so
           # titles that both start with the same name collapse to an identical
-          # "karpenter-exter..." and the chart and the image become
+          # "external-node-au..." and the chart and the image become
           # indistinguishable in the list.
-          gh release create "$TAG" --title "chart v$VERSION - karpenter-external" \
+          gh release create "$TAG" --title "chart v$VERSION - external-node-autoscaler" \
             --notes-file chart-notes.md

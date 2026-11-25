@@ -4,9 +4,11 @@ Rent a machine from any provider the moment your pods need one, attach it to a
 managed Kubernetes cluster as an ordinary node — **with no per-node fee** — and
 give it back when it goes idle.
 
-The operator watches Pending pods, works out what would actually fit them, rents
-one from whichever provider has stock, and releases it once nothing is using it.
-The machine joins through [Liqo](https://github.com/liqotech/liqo) rather than as
+[Karpenter](https://karpenter.sh) decides who needs a machine, exactly as it
+does for EC2: it watches Pending pods, works out what would fit them, and asks
+for it. What it asks here is a provider this repo adds, which rents the machine
+from whichever account has it cheapest and in stock, and releases it once
+nothing is using it. The machine joins through [Liqo](https://github.com/liqotech/liqo) rather than as
 a cluster member, so the hub does not bill you per attached node the way AWS EKS
 Hybrid Nodes does. You pay the machine's provider, and the control plane you were
 already paying for.
@@ -18,18 +20,22 @@ already paying for.
 
 ## Demo
 
-A deployment is scaled from 0 to 1 and back again, and the autoscaler rents a
-machine around it and gives it back. Nothing below is stepped through by hand —
+A deployment is scaled from 0 to 1 and back again, and a machine is rented
+around it and given back. Nothing below is stepped through by hand —
 the only human action is changing the replica count. The long waits — renting
 and booting the machine, and waiting out the idle timer — are cut from the
 recording; everything else runs in real time.
 
+The recordings were made with the Python operator this repo started with.
+Karpenter has since replaced it; what you see is the same, except that a node
+is now named after its NodeClaim (`cpu-dryrun-zlnwl`, not `external-vultr-7d50`).
+
 ### 1. A Pending pod becomes a rented machine
 
 `cpu-demand` is scaled to 1. Every node in the hub is wrong for
-it, so the pod sits **Pending** — which is the demand signal. The autoscaler
-measures what the pod actually asked for, picks a flavor big enough, and rents a
-box from Vultr. It boots, installs k3s, peers over Liqo, and joins the cluster
+it, so the pod sits **Pending** — which is the demand signal. Karpenter
+measures what the pod actually asked for, picks a machine type big enough, and
+a box is rented from Vultr. It boots, installs k3s, peers over Liqo, and joins the cluster
 as `external-vultr-7d50`, a node that did not exist a minute earlier. The pod
 schedules onto it.
 
@@ -64,10 +70,11 @@ path aware of it.
 <details>
 <summary><b>4. Idle, and the machine goes back</b></summary>
 
-The deployment is scaled to 0. The node is not released immediately — the
-autoscaler waits for it to stay idle, and only a pod that is not a DaemonSet
-counts as work. When the timer runs out it tears the peering down, deletes the
-machine at the provider, and the node disappears from the cluster.
+The deployment is scaled to 0. The node is not released immediately —
+Karpenter waits for it to stay empty for the pool's `consolidateAfter`, and
+only a pod that is not a DaemonSet counts as work. When the timer runs out the
+peering is torn down, the machine is deleted at the provider, and the node
+disappears from the cluster.
 
 <img width="1200" height="675" alt="The idle machine is released and the node disappears from the cluster" src="https://github.com/user-attachments/assets/d7f856ff-1255-4fe7-be75-d40cfafd29cf" />
 
@@ -76,34 +83,67 @@ machine at the provider, and the node disappears from the cluster.
 
 ## 1. Autoscaling across providers
 
-The operator in `src` runs a level-based reconcile loop: it
-derives all state fresh every pass, so there is nothing to get out of sync.
+The scaling logic is Karpenter's, linked as a library and unchanged: which
+pods are waiting, what would fit them, when a node is empty, when one is dead.
+The code in [`karpenter-external/`](karpenter-external/) only answers what Karpenter asks a
+cloud: which machine types exist and what they cost, rent this one, release
+that one.
 
-Demand is **what the pods actually ask for** — cpu, memory, GPUs, pod count —
-not a replica count. Pending, unschedulable pods are bin-packed against the free
-space on existing nodes; whatever does not fit becomes the machines to rent.
-
-Choosing a machine walks the configuration in order:
+What can be rented is three kinds of object, applied like any other manifest:
 
 ```yaml
-pools:
-  - name: gpu
-    providers:
-      - name: ovh
-        priority: 10
-        flavors: [a10-45, rtx5000-28]
-      - name: vultr
-        priority: 20
-        flavors: [vcg-a40-24c-120g-48vram]
+# An account at a provider. Its keys are in a Secret it names.
+apiVersion: byon.haptikos.io/v1alpha1
+kind: ProviderAccount
+metadata: {name: ovh}
+spec:
+  type: ovh
+  credentialsSecret: ovh-creds
+  ovh: {project: <project id>}
+---
+# Where a pool's machines come from, and how they are set up.
+apiVersion: byon.haptikos.io/v1alpha1
+kind: ExternalNodeClass
+metadata: {name: gpu}
+spec:
+  gpu: true
+  rentFrom:
+    - {account: ovh, region: GRA11}
+    - {account: vultr, region: fra}
+---
+# Karpenter's own NodePool: which machine types, which pods, when to give back.
+apiVersion: karpenter.sh/v1
+kind: NodePool
+metadata: {name: gpu}
+spec:
+  template:
+    spec:
+      nodeClassRef: {group: byon.haptikos.io, kind: ExternalNodeClass, name: gpu}
+      requirements:
+        - key: node.kubernetes.io/instance-type
+          operator: In
+          values: [vcg-a16-6c-60g-16vram, a10-45]
+  disruption: {consolidationPolicy: WhenEmpty, consolidateAfter: 10m}
+  limits: {nvidia.com/gpu: "1"}
 ```
 
-For each pod, every flavor is checked **one by one**: is it big enough, is it
-sold in this region, is it in stock right now. The first that answers gets
-rented. When a provider has nothing, the pool falls through to the next one in
-the same pass rather than stalling — which is the point of having two.
+(Shortened; the full ones are in [`karpenter-external/examples/`](karpenter-external/examples/).)
 
-Machines are released when they go idle, and only DaemonSets running on a node
-do not count as "busy".
+Of the machine types a pool allows and the pending pods fit on, the
+**cheapest in stock** is rented, across every account and region the
+NodeClass lists. When a provider has none, or the account has hit a limit
+there, the next one is tried rather than stalling — which is the point of
+having two. While nothing can be rented the pod says why, in an event:
+`Waiting for NodePool gpu, where nothing can be rented now: a10-45 (out of
+stock).`
+
+Machines are released when they have been empty for the pool's
+`consolidateAfter`; DaemonSets do not count as "busy". A machine that fails to
+build, or dies after joining, is replaced.
+
+It runs next to AWS's own Karpenter on the same cluster: the two share the
+NodePool and NodeClaim types, and each acts only on the pools that name its
+kind of NodeClass.
 
 
 ## 2. Bring your own node
@@ -187,7 +227,7 @@ implemented — today, treat a rented machine as scratch.
 The rented box runs **its own single-node k3s server**, so it has to be a real
 virtual machine you get root on — not a managed container.
 
-- **Root on a real VM.** `provision.sh` installs k3s from `get.k3s.io`, loads
+- **Root on a real VM.** `provision.sh` installs k3s, loads
   kernel modules (`modprobe nvidia` on GPU boxes) and writes iptables rules for
   the pod CIDR. None of that is possible where you are handed a container.
 - **A routable public IPv4.** The hub opens the peering to the machine; the
@@ -200,8 +240,9 @@ Two more that the current implementation leans on, neither of them fundamental:
   authorities and the provisioning script today. A provider without it could be
   handled by connecting to the machine once it is up and pushing the same
   payload — that is simply not implemented.
-- **Control of its own firewall.** The machine runs `ufw`, denying everything
-  inbound except SSH and the ports the hub needs. Drop it where the provider
+- **Control of its own firewall.** The machine runs `ufw` from the first
+  moment of its boot, denying everything inbound except the ports the hub
+  needs (and SSH, when the pool sets keys). Drop it where the provider
   gives you security groups instead, or where you would rather manage it
   elsewhere; nothing else depends on it.
 
@@ -212,66 +253,94 @@ are the ones renting plain VMs.
 
 ## Why only two providers
 
-Adding a provider is a small, well-bounded job — a directory with four methods
-in it, no change to the core, the chart or the Dockerfile. With an LLM it is a
-few hours of work.
+Adding a provider is a small, well-bounded job, in four places:
+
+1. A Go package with eight methods (its type, who you are, validate, list
+   machine types, create, get, list, delete).
+2. One entry in the table that builds a provider from an account
+   (`Factories` in `pkg/accounts`).
+3. The `ProviderAccount` type: a new value for `spec.type`, and a section for
+   its settings if it has any, then `make generate` for the CRD.
+4. An example and a line in the docs.
+
+Nothing else in the controller or the chart changes. With an LLM it is a few
+hours of work. What the provider itself has to offer is the list above:
+cloud-init, a public address, and a way to mark an instance as this
+cluster's (a tag, or a name).
 
 What is *not* cheap is getting an account with GPU capacity actually approved
 and enough credit to test against. That, not the code, is why there are two.
 
-See [`src/README.md`](src/README.md) for
-what a provider has to implement.
+See [`karpenter-external/pkg/providers/providers.go`](karpenter-external/pkg/providers/providers.go)
+for what a provider has to implement.
 
 ## Layout
 
 ```
-src/   the operator: reconcile loop, packing, providers
-charts/                    its Helm chart — pools, flavors, reserves, limits
-liqo-values/               Liqo values for the hub
-experiment/                terraform + Makefile to try it on a fresh AWS account
+karpenter-external/                  the controller: Karpenter core plus the provider, the joiner, cloud-init
+charts/karpenter-external/  its Helm chart, with the ExternalNodeClass and ProviderAccount CRDs
+liqo-values/                Liqo values for the hub
+experiment/                 terraform + Makefile to try it on a fresh AWS account
+docs/                       how it got here: the plan, and what each live run showed
 ```
 
-`src`, `charts` and `liqo-values` are the solution. `experiment` is the harness
-that stands up a cluster to run it on — see
-[`experiment/README.md`](experiment/README.md) to get started.
+`karpenter-external`, `charts` and `liqo-values` are the solution. `experiment` is the
+harness that stands up a cluster to run it on — see
+[`experiment/README.md`](experiment/README.md) to get started, and
+[`karpenter-external/README.md`](karpenter-external/README.md) for installing it on a cluster
+you already have.
 
 ## How a machine joins
 
 The hub never trusts a machine it did not create, and the machine never calls
 the hub:
 
-1. The operator generates that machine's certificate authorities up front and
-   keeps them in a Secret.
+1. Karpenter asks for a machine. The controller generates that machine's
+   certificate authorities up front and keeps a client credential in a Secret.
 2. It rents a box, handing it those CAs as cloud-init user data.
 3. The box installs k3s and Liqo, opens only the ports the hub needs, and labels
    itself complete.
-4. The operator peers with it, and the ResourceSlice Liqo returns becomes a
-   virtual node carrying the pool's labels and taints.
+4. The controller peers with it, and Liqo creates a virtual node. The
+   controller ties that node to Karpenter's NodeClaim, and Karpenter gives it
+   the pool's labels and taints.
 
-Because the CAs are minted first, the operator can assemble a kubeconfig for a
-cluster that has not booted yet, and a machine that never boots leaves nothing
-behind but a Secret that gets reaped.
+Because the CAs are minted first, the controller can assemble a kubeconfig for
+a cluster that has not booted yet, and a machine that never boots leaves
+nothing behind but a Secret that is deleted with its NodeClaim.
 
 ## Status and limits
 
+What has run on a live EKS hub: CPU machines at both providers and a GPU
+machine at OVH, from Pending pod to released machine; one pool across both
+providers and several regions; waiting for stock; switching provider when one
+refuses; running beside AWS's Karpenter.
+[`docs/karpenter-migration-plan.md`](docs/karpenter-migration-plan.md) has the
+dated notes, including what has not been tried.
+
 What is not there:
 
-- No consolidation or rebalancing. Packing is first-fit-decreasing, an
-  approximation on purpose.
-- Nothing here is production-hardened: no HA for the operator, no alerting, no
-  cost controls beyond a machine ceiling per pool and per fleet.
-- Two providers, OVH and Vultr. Both work; neither is exhaustively exercised.
-- Liqo is pinned to v1.2.0 and must match on both sides.
+- Custom images, extra user data, volumes at the provider, and replacing
+  machines when a NodeClass changes.
+- Nothing here is production-hardened: no alerting, no cost controls beyond a
+  NodePool's `limits`, and a burst of many machines at once is untested.
+- Two providers, OVH and Vultr. Both work; neither is exhaustively exercised,
+  and no GPU has been rented at Vultr.
+- Liqo is pinned to v1.2.0 and must match on both sides. Karpenter is pinned
+  to v1.15.1.
 
 ## License
 
-MIT — see [LICENSE](LICENSE). That covers the operator, the chart and the
-terraform; it is all original work.
+MIT — see [LICENSE](LICENSE). That covers the controller, the chart and the
+terraform, which are original work with two small exceptions: the start-up
+wiring in `karpenter-external/cmd/controller/main.go` and the ClusterRole in
+the chart are adapted from Karpenter's own example provider. Those two say so
+at the top and remain under Apache-2.0.
 
-[Liqo](https://github.com/liqotech/liqo) is Apache-2.0 and is used as a
-product, not as source: nothing here vendors or modifies it. The one place that
-matters is the operator image, which bakes in the `liqoctl` binary and so
-redistributes it — the image therefore carries Liqo's license at
-`/licenses/liqo/LICENSE`. Everything else — the Liqo chart on the hub, and the
-`liqoctl` each rented machine installs from cloud-init — is downloaded from
+[Karpenter](https://github.com/kubernetes-sigs/karpenter) and
+[Liqo](https://github.com/liqotech/liqo) are both Apache-2.0, and neither is
+vendored here. They reach the controller image in two ways, and the image
+carries each one's license (and Karpenter's NOTICE) under `/licenses/`:
+Karpenter is compiled into the binary as a Go library, and the `liqoctl`
+binary is baked in beside it. Everything else — the Liqo chart on the hub,
+Karpenter's CRDs, and the `liqoctl` each rented machine installs from cloud-init — is downloaded from
 upstream at install time, onto your own infrastructure.

@@ -1,0 +1,74 @@
+# One GPU pool, two providers. Named and labelled `gpu`, which is the pool the
+# experiment's `make test-gpu` workload (vLLM) selects.
+#
+# Karpenter rents the cheapest listed machine that fits the pending pods and
+# falls through to the next when a provider has no stock or the account has
+# reached a limit there: Vultr's A16 is the cheaper of the two, and when it
+# cannot be had this pool reaches OVH without anyone noticing.
+#
+# Needs both ProviderAccounts from accounts.yaml, and both must be Ready, or
+# the NodeClass is not. Delete an entry to rent from one.
+apiVersion: byon.haptikos.io/v1alpha1
+kind: ExternalNodeClass
+metadata:
+  name: gpu
+spec:
+  # Installs the NVIDIA driver, container toolkit and device plugin. Most of
+  # the boot time of a GPU machine.
+  gpu: true
+  rentFrom:
+    - account: ovh
+      region: GRA11
+    # Frankfurt, one of the regions where the A16 plan below is sold. A plan
+    # not sold in the region is simply not offered.
+    - account: vultr
+      region: fra
+---
+apiVersion: karpenter.sh/v1
+kind: NodePool
+metadata:
+  name: gpu
+spec:
+  template:
+    metadata:
+      labels:
+        byon/pool: gpu
+        # Required by Liqo; see cpu-pool.yaml.
+        liqo.io/type: virtual-node
+    spec:
+      nodeClassRef:
+        group: byon.haptikos.io
+        kind: ExternalNodeClass
+        name: gpu
+      taints:
+        # Without this a pod naming no pool could land here and rent a GPU.
+        - key: byon/pool
+          value: gpu
+          effect: NoSchedule
+        - key: virtual-node.liqo.io/not-allowed
+          value: "true"
+          effect: NoExecute
+      requirements:
+        # THE COST OF MIXING: an a10-45 (24 GB VRAM) and an A16 (16 GB) both
+        # advertise nvidia.com/gpu: 1 and nothing expresses the difference.
+        # Size workloads for the smaller card, or pin them with a
+        # nodeSelector on node.kubernetes.io/instance-type.
+        - key: node.kubernetes.io/instance-type
+          operator: In
+          values:
+            - vcg-a16-6c-60g-16vram   # Vultr: 1x A16, 6 vCPU, the cheaper
+            - a10-45                  # OVH: 1x A10, 30 vCPU
+        # To pin the pool without touching the NodeClass, require any of
+        # byon.haptikos.io/provider (ovh, vultr), byon.haptikos.io/account
+        # (a ProviderAccount name) or topology.kubernetes.io/zone (a region):
+        # - key: byon.haptikos.io/provider
+        #   operator: In
+        #   values: [ovh]
+      expireAfter: Never
+  disruption:
+    # A GPU machine is expensive idle and slow to come back: this is the
+    # trade between the two.
+    consolidationPolicy: WhenEmpty
+    consolidateAfter: 10m
+  limits:
+    nvidia.com/gpu: "1"

@@ -14,9 +14,9 @@ variable "cluster_version" {
   description = <<-EOT
     Kubernetes version of the hub control plane.
 
-    Keep the reaper's kubectl in step when bumping this: charts/liqo-pod-reaper
-    pins `alpine/k8s:<minor>` and kubectl only supports ±1 minor of skew
-    against the API server.
+    Re-run `make kube-proxy-fence` after bumping: the add-on is updated with
+    resolve_conflicts_on_update = OVERWRITE, which restores the DaemonSet
+    template without the virtual-node fence. `make up` does it for you.
   EOT
   type        = string
   default     = "1.36"
@@ -97,11 +97,10 @@ variable "node_instance_type" {
     t3.medium: 17), and every peering costs two hub pods: a `gw-<machine>`
     gateway and a `vk-<machine>` virtual kubelet.
 
-    3 x t3.small is 33 slots, ~23 of them taken by kube-system, liqo and the
-    operator: five concurrent peerings. Machines rented beyond that boot and
-    then fail to peer, holding the operator's single-threaded loop for the full
-    liqoctl timeout each while they bill. Raise this, or node_count, before
-    raising a pool's max_machines.
+    3 x t3.small is 33 slots, ~23 of them taken by kube-system, liqo and
+    Karpenter: five concurrent peerings. Machines rented beyond that boot and
+    then fail to peer, and bill until Karpenter gives up on them after 15
+    minutes. Raise this, or node_count, before raising a NodePool's limits.
   EOT
   type        = string
   default     = "t3.medium"

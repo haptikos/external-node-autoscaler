@@ -45,7 +45,7 @@ output "vpc_cidr" {
 output "hub_egress_ips" {
   description = <<-EOT
     Addresses the hub's outbound traffic arrives from, space-separated. Becomes
-    `config.hubEgressIps` on the autoscaler, which renders it into each rented
+    `config.hubEgressIps` on karpenter-external, which renders it into each rented
     machine's ufw allowlist for the k3s API and the WireGuard tunnel.
 
     With `use_private_subnets = true` this is the single NAT gateway's public

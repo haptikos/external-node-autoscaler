@@ -1,0 +1,55 @@
+# The GPU pool of gpu-pool.yaml with Vultr's cheapest GPU only: one A16
+# (16 GB), one region, at most one machine. For testing the GPU path at
+# Vultr without a fallback renting something else in its place.
+#
+# The NodePool has the same name and labels as gpu-pool.yaml's, so the
+# experiment's `make test-gpu` workload (vLLM) selects it unchanged. Do not
+# apply it next to ovh-gpu-pool.yaml: both are called `gpu`.
+#
+# Needs the ProviderAccount `vultr` from accounts.yaml.
+apiVersion: byon.haptikos.io/v1alpha1
+kind: ExternalNodeClass
+metadata:
+  name: gpu
+spec:
+  # Installs the NVIDIA driver, container toolkit and device plugin. Most of
+  # the boot time of a GPU machine.
+  gpu: true
+  rentFrom:
+    - account: vultr
+      region: fra
+---
+apiVersion: karpenter.sh/v1
+kind: NodePool
+metadata:
+  name: gpu
+spec:
+  template:
+    metadata:
+      labels:
+        byon/pool: gpu
+        # Required by Liqo; see cpu-pool.yaml.
+        liqo.io/type: virtual-node
+    spec:
+      nodeClassRef:
+        group: byon.haptikos.io
+        kind: ExternalNodeClass
+        name: gpu
+      taints:
+        # Without this a pod naming no pool could land here and rent a GPU.
+        - key: byon/pool
+          value: gpu
+          effect: NoSchedule
+        - key: virtual-node.liqo.io/not-allowed
+          value: "true"
+          effect: NoExecute
+      requirements:
+        - key: node.kubernetes.io/instance-type
+          operator: In
+          values: [vcg-a16-6c-60g-16vram]   # 1x A16 16 GB, 6 vCPU, 60 GB
+      expireAfter: Never
+  disruption:
+    consolidationPolicy: WhenEmpty
+    consolidateAfter: 10m
+  limits:
+    nvidia.com/gpu: "1"

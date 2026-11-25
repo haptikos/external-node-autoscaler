@@ -1,0 +1,41 @@
+# The accounts machines can be rented from. Create one per real account;
+# NodeClasses name them in spec.rentFrom, any number of times, with a region.
+#
+# Each account names a Secret in the controller's namespace that holds its
+# keys and nothing else:
+#
+#   kubectl -n karpenter-external create secret generic vultr-creds \
+#     --from-literal=VULTR_API_KEY=...
+#
+#   kubectl -n karpenter-external create secret generic ovh-creds \
+#     --from-literal=OVH_APPLICATION_KEY=... \
+#     --from-literal=OVH_APPLICATION_SECRET=... \
+#     --from-literal=OVH_CONSUMER_KEY=...
+#
+# The Secret is read when used: create or replace it at any time, with no
+# restart. `kubectl get provideraccounts` shows whether the provider accepts
+# the keys, and why not.
+#
+# Delete whichever account you do not have. For a second account at the same
+# provider, add another object with its own name and Secret. Two objects must
+# not point at the same real account.
+apiVersion: byon.haptikos.io/v1alpha1
+kind: ProviderAccount
+metadata:
+  name: vultr
+spec:
+  type: vultr
+  credentialsSecret: vultr-creds
+---
+apiVersion: byon.haptikos.io/v1alpha1
+kind: ProviderAccount
+metadata:
+  name: ovh
+spec:
+  type: ovh
+  credentialsSecret: ovh-creds
+  ovh:
+    # Which OVH API to talk to: ovh-eu, ovh-ca or ovh-us. Not a region.
+    endpoint: ovh-eu
+    # The 32 character id under the project's name in the OVH console.
+    project: REPLACE_WITH_PROJECT_ID

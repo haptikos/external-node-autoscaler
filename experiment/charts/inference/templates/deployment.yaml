@@ -55,8 +55,8 @@ spec:
         {{- end }}
         {{- with .Values.vllm.poolTolerations }}
         # One per taint on the selected pool. Without these the pod matches no
-        # pool at all: the autoscaler reports it unroutable and rents nothing,
-        # and the scheduler would refuse the node even if one existed.
+        # pool at all: Karpenter says so on the pod and rents nothing, and the
+        # scheduler would refuse the node even if one existed.
         {{- toYaml . | nindent 8 }}
         {{- end }}
       {{- end }}

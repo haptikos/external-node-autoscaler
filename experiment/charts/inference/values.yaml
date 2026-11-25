@@ -14,7 +14,7 @@ offloading:
   # the name `liqoctl offload namespace` uses. Do not rename it.
   name: offloading
   # Remote: nothing in this namespace may run on hub nodes. That is what turns
-  # an unschedulable pod into an honest demand signal for the autoscaler.
+  # an unschedulable pod into an honest demand signal for Karpenter.
   podOffloadingStrategy: Remote
   # EnforceSameName: the twin namespace on K3s is also called `inference`, so
   # k3s-side/11-vllm-public-nodeport.yaml can target it by name.
@@ -42,8 +42,11 @@ vllm:
 
   model: mistralai/Mistral-7B-Instruct-v0.3
   extraArgs:
-    - --max-model-len=8192
-    - --gpu-memory-utilization=0.92
+    # Sized for the smallest GPU tested, a 16 GB A16: the model's weights are
+    # about 14.5 GB, so the context is short and nearly all of the card is
+    # handed to vLLM.
+    - --max-model-len=2048
+    - --gpu-memory-utilization=0.97
 
   port: 8000
 
@@ -69,7 +72,8 @@ vllm:
 
   resources:
     requests:
-      cpu: "6"
+      # Fits a 6 vCPU machine after what is reserved for the system.
+      cpu: "4"
       memory: 20Gi
       nvidia.com/gpu: 1
     limits:
@@ -102,9 +106,9 @@ vllm:
   podAnnotations: {}
   podLabels: {}
 
-  # WHICH POOL this wants. Must match the labels and taints the autoscaler
-  # stamps on that pool's virtual nodes — a selector naming a pool that does not
-  # exist matches nothing and rents NOTHING rather than guessing.
+  # WHICH POOL this wants. Must match the labels and taints of a NodePool's
+  # template — a selector naming a pool that does not exist matches nothing
+  # and rents NOTHING rather than guessing.
   nodeSelector:
     byon/pool: gpu
 
@@ -134,12 +138,12 @@ cpu:
   # virtual kubelet. That ceiling is on the hub, not the pool, which is why it
   # surprises. With the shipped 3 x t3.small (11 pods each):
   #
-  #   33 slots - 23 for kube-system/liqo/the operator = 10 free = 5 peerings
+  #   33 slots - 23 for kube-system/liqo/Karpenter = 10 free = 5 peerings
   #
   # Past that, machines are rented, boot, and cannot peer: the gateway pod stays
-  # Pending, the operator reads the scheduler's verdict off it and abandons the
-  # handshake, and the machine bills until the boot timeout reaps it. A cost you
-  # notice rather than a hang. Check headroom before raising this:
+  # Pending, and the machine bills until Karpenter gives up on a node that
+  # never appeared (15 minutes) and releases it. A cost you notice rather than
+  # a hang. Check headroom before raising this:
   #
   #   kubectl get nodes -l '!liqo.io/type' \
   #     -o custom-columns=N:.metadata.name,MAXPODS:.status.allocatable.pods
@@ -179,21 +183,19 @@ cpu:
       limits:
         memory: 32Mi
 
-  # SIZED AGAINST THE POOL, and not optional. A request no rented machine can
-  # satisfy never becomes a Running pod: the autoscaler rents, the pod still does
-  # not fit, and the pool churns to maxMachines while nothing schedules.
+  # SIZED AGAINST THE POOL, and not optional. A request no machine type of
+  # the pool can hold is never rented for: Karpenter says so on the pod and
+  # the pod stays Pending.
   #
   # The budget is NOT the machine's spec sheet. A virtual node advertises the
-  # flavor's capacity MINUS the pool's system+daemonset reserve. The operator logs
-  # the real figure every pass:
+  # machine's capacity MINUS what the ExternalNodeClass reserves for the
+  # system (700m and 1536Mi unless it says otherwise). `kubectl describe node`
+  # on a rented one shows the real figure: a 2 vCPU / 8 GB b3-8 leaves 1300m
+  # and about 6 GB.
   #
-  #   pool cpu-dryrun: ... flavors=[d2-4=Resources(cpu=1200m, memory=2150Mi, ...)]
-  #
-  # — a 2 vCPU / 4 GB d2-4 whose 800m/1664Mi reserve leaves 1200m and 2150Mi.
-  #
-  # So the request below is just under one machine's worth, and that
-  # one-pod-per-machine ratio is the useful part: raise `replicas` and you rent
-  # that many machines, exercising the pool's OVH-then-Vultr fall-through.
+  # So the request below is more than half of one small machine, and that
+  # one-pod-per-machine ratio is the useful part: raise `replicas` and you
+  # rent that many machines.
   #
   # The scheduler uses the POD total, so it includes the heartbeat sidecar above:
   # 1000m + 10m against 1200m advertised. A bigger reserve or a smaller flavor

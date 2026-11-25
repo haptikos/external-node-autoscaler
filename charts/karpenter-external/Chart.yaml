@@ -1,0 +1,8 @@
+apiVersion: v2
+name: karpenter-external
+description: Karpenter with a provider that rents machines from external clouds and attaches them to the hub as Liqo virtual nodes.
+type: application
+# PLACEHOLDERS, not the released version — CI stamps both when it packages the
+# chart (.github/workflows/chart.yml).
+version: 0.0.0-dev
+appVersion: "dev"

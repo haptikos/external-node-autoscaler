@@ -12,16 +12,13 @@ SHELL := /bin/bash
 .DEFAULT_GOAL := help
 
 TF_DIR              ?= terraform
-# The solution: the operator chart, its source, and the Liqo values. Outside
+# The solution: the controller, its chart, and the Liqo values. Outside
 # experiment/ because they are what is being demonstrated, not the harness.
-AUTOSCALER_CHART    ?= ../charts
+KARPENTER_DIR       ?= ../karpenter-external
+KARPENTER_CHART     ?= ../charts/karpenter-external
 LIQO_VALUES         ?= ../liqo-values/values-eks.yaml
 # The demo workload. Lives here because it exists only to generate demand.
 INFERENCE_CHART     ?= charts/inference
-
-# Local, gitignored overlay holding your provider account settings. Created
-# from ../charts/values.local.yaml.example.
-AUTOSCALER_VALUES   ?= $(AUTOSCALER_CHART)/values.local.yaml
 
 LIQO_VERSION        ?= v1.2.0
 
@@ -35,19 +32,33 @@ LIQO_VERSION        ?= v1.2.0
 # that is already gone.
 ALB_CONTROLLER_VERSION ?= 3.5.0
 LIQO_NAMESPACE      ?= liqo
-AUTOSCALER_NS       ?= external-node-autoscaler
 INFERENCE_NS        ?= inference
 
 # MUST match the inference chart's `gateway.namespace`: teardown finds the
 # ALB-backed Ingress by it.
 GATEWAY_NS          ?= inference-gw
-IMAGE_TAG           ?= latest
+
+# Karpenter with our provider (../karpenter-external), run from the working tree: the
+# image is built here and pushed to the ECR repository terraform creates, so
+# a change can be tried before it is committed or published.
+KARPENTER_NS        ?= karpenter-external
+KARPENTER_TAG       ?= dev
+# Karpenter's feature gates. Empty keeps the chart's default, NodeRepair=true.
+KARPENTER_GATES     ?=
+# "skip" leaves NodePool/NodeClaim CRDs alone, for a hub that already runs
+# another Karpenter.
+KARPENTER_CORE_CRDS ?= install
+
+# AWS's own Karpenter, to run karpenter-external beside it. MUST be the version
+# of sigs.k8s.io/karpenter in ../karpenter-external/go.mod: the two share the NodePool
+# and NodeClaim CRDs, and this chart is what installs them.
+AWS_KARPENTER_VERSION ?= 1.15.1
 
 # Kubeconfig for a hand-managed K3s cluster. Only `liqoctl unpeer` needs it;
 # rented machines peer and unpeer themselves.
 K3S_KUBECONFIG      ?= k3s.yaml
 
-# How long `make down` waits for the autoscaler to release rented machines.
+# How long `make down` waits for Karpenter to release rented machines.
 DRAIN_TIMEOUT       ?= 300
 
 # How long `make down` waits for the gateway's ALB. Overrun it and the load
@@ -56,18 +67,9 @@ ALB_TIMEOUT         ?= 180
 
 # Replicas ARE the demand: one pending pod is one unit in the pool it selects.
 GPU_REPLICAS        ?= 1
-# Same for the CPU stand-in, and it goes further: the cpu-dryrun pool's machines
-# fit exactly one of these pods each, so N replicas rents N machines and
-# `CPU_REPLICAS=4 make test-cpu` is how the pool's OVH-then-Vultr fall-through
-# gets exercised without buying a GPU to do it.
+# Same for the CPU stand-in. Its pod takes more than half of the cpu-dryrun
+# pool's machines, so N replicas rents N machines.
 CPU_REPLICAS        ?= 1
-
-# The secrets `next-steps` checks for, read out of the values file rather than
-# listed here: a hardcoded list goes stale the moment a second provider is
-# added, and it goes stale silently — the check reports all-clear while the
-# operator CrashLoopBackOffs on a credential nobody was asked for.
-_VALUES_FOR_SECRETS  = $(if $(wildcard $(AUTOSCALER_VALUES)),$(AUTOSCALER_VALUES),$(AUTOSCALER_CHART)/values.yaml)
-PROVIDER_SECRETS    ?= $(shell awk '/^[[:space:]]*credentialsSecret:/ {print $$2}' $(_VALUES_FOR_SECRETS) 2>/dev/null | tr -d '"' | sort -u)
 
 TF = terraform -chdir=$(TF_DIR)
 
@@ -109,12 +111,12 @@ help: ## Show this help
 ################################################################################
 
 .PHONY: up
-up: preflight tf-apply kubeconfig kube-proxy-fence liqo-install charts next-steps ## Full create: terraform -> liqo -> charts
+up: preflight tf-apply kubeconfig kube-proxy-fence liqo-install alb-controller karpenter-image karpenter next-steps ## Full create: terraform -> liqo -> build, push and install Karpenter
 
 .PHONY: preflight
 preflight: ## Verify the toolchain and the liqoctl/chart version lock
 	@missing=0; \
-	for t in terraform aws kubectl helm; do \
+	for t in terraform aws kubectl helm docker; do \
 	  command -v $$t >/dev/null 2>&1 || { echo "MISSING: $$t"; missing=1; }; \
 	done; \
 	if command -v liqoctl >/dev/null 2>&1; then \
@@ -207,8 +209,7 @@ alb-controller: ## Install/upgrade aws-load-balancer-controller (creates the `al
 	@# value surfaces as an ALB stuck "provisioning".
 	@#
 	@# NOT fenced off virtual nodes: it does not need to be while every pool
-	@# carries taints. But autoscaler/liqo.py REPLACES a virtual node's taints
-	@# with its pool's, so a pool declared with no `taints:` yields an untainted
+	@# carries taints. A NodePool declared with no `taints:` yields an untainted
 	@# node this could land on — and it would be torn down with the machine.
 	@cluster="$(call tf_out,cluster_name)"; \
 	vpc="$(call tf_out,vpc_id)"; \
@@ -231,61 +232,142 @@ alb-controller: ## Install/upgrade aws-load-balancer-controller (creates the `al
 	@echo "IngressClasses now available:"
 	@kubectl get ingressclass 2>/dev/null || true
 
-.PHONY: charts
-charts: alb-controller autoscaler inference ## Install/upgrade all in-cluster charts
-
-.PHONY: autoscaler
-autoscaler: ## Install/upgrade the external-node-autoscaler
-	@url="ghcr.io/haptikos/external-node-autoscaler"; \
-	egress="$(call tf_out,hub_egress_ips)"; \
-	extra=""; [ -f "$(AUTOSCALER_VALUES)" ] && extra="-f $(AUTOSCALER_VALUES)"; \
-	[ -n "$$extra" ] || echo "NOTE: $(AUTOSCALER_VALUES) not found — using chart defaults. The chart passes provider settings through untouched, so this installs cleanly and then CrashLoopBackOffs; the operator log names the missing key."; \
-	helm upgrade --install external-node-autoscaler $(AUTOSCALER_CHART) \
-	  --namespace $(AUTOSCALER_NS) --create-namespace \
-	  $$extra \
-	  --set-string image.repository="$$url" \
-	  --set-string image.tag="$(IMAGE_TAG)" \
-	  --set-string config.liqoVersion="$(LIQO_VERSION)" \
-	  --set-string config.hubEgressIps="$$egress"
-	@# Empty is correct in public-subnet mode, where the hub has no stable egress
-	@# address to pin — so this reports rather than fails.
-	@egress="$(call tf_out,hub_egress_ips)"; \
-	if [ -n "$$egress" ]; then \
-	  echo "rented machines will allow the hub only from: $$egress"; \
-	else \
-	  echo "NOTE: no stable hub egress address (public-subnet mode) — rented"; \
-	  echo "      machines will allow 6443/tcp and the WireGuard ports from"; \
-	  echo "      ANY source. Set use_private_subnets = true to pin them."; \
-	fi
-
 .PHONY: inference
 inference: ## Install/upgrade the offloaded namespace + vLLM
 	helm upgrade --install inference $(INFERENCE_CHART) \
 	  --namespace $(INFERENCE_NS) --create-namespace
 
+################################################################################
+# karpenter
+################################################################################
+
+.PHONY: hub-context
+hub-context:
+	@# Everything below installs a controller that rents machines and deletes
+	@# nodes. It must only ever land on the hub terraform built, whatever
+	@# kubectl happens to be pointed at.
+	@cluster="$(call tf_out,cluster_name)"; \
+	[ -n "$$cluster" ] || { $(call tf_explain,cluster_name); }; \
+	ctx=$$(kubectl config current-context 2>/dev/null || true); \
+	case "$$ctx" in \
+	  *":cluster/$$cluster") ;; \
+	  *) echo "kubectl context is '$$ctx', not the hub '$$cluster'. Run 'make kubeconfig' first."; exit 1 ;; \
+	esac
+
+.PHONY: karpenter-image
+karpenter-image: ## Build karpenter-external from the working tree and push it to ECR
+	@repo="$(call tf_out,karpenter_image_repository)"; \
+	region="$(call tf_out,region)"; \
+	[ -n "$$repo" ] || { $(call tf_explain,karpenter_image_repository); }; \
+	aws ecr get-login-password --region "$$region" \
+	  | docker login --username AWS --password-stdin "$${repo%%/*}"; \
+	docker build --platform linux/amd64 --build-arg LIQO_VERSION=$(LIQO_VERSION) \
+	  -t "$$repo:$(KARPENTER_TAG)" $(KARPENTER_DIR); \
+	docker push "$$repo:$(KARPENTER_TAG)"
+
+.PHONY: karpenter
+karpenter: hub-context ## Install/upgrade karpenter-external from the ECR image
+	$(MAKE) -C $(KARPENTER_DIR) crds CONTEXT="$$(kubectl config current-context)" CORE_CRDS=$(KARPENTER_CORE_CRDS)
+	@repo="$(call tf_out,karpenter_image_repository)"; \
+	cluster="$(call tf_out,cluster_name)"; \
+	egress="$(call tf_out,hub_egress_ips)"; \
+	[ -n "$$repo" ] || { $(call tf_explain,karpenter_image_repository); }; \
+	kubectl create namespace $(KARPENTER_NS) --dry-run=client -o yaml | kubectl apply -f - >/dev/null; \
+	helm upgrade --install karpenter-external $(KARPENTER_CHART) \
+	  --namespace $(KARPENTER_NS) \
+	  --set-string image.repository="$$repo" \
+	  --set-string image.tag="$(KARPENTER_TAG)" \
+	  --set-string config.clusterName="$$cluster" \
+	  --set-string config.liqoVersion="$(LIQO_VERSION)" \
+	  --set-string config.liqoNamespace="$(LIQO_NAMESPACE)" \
+	  --set-string config.hubEgressIps="$$egress" \
+	  $(if $(KARPENTER_GATES),--set-string config.featureGates="$(KARPENTER_GATES)")
+	@# The tag is reused on every build, so an unchanged release would keep
+	@# running the old image. Restarting makes it pull.
+	kubectl -n $(KARPENTER_NS) rollout restart deployment -l app.kubernetes.io/instance=karpenter-external
+	kubectl -n $(KARPENTER_NS) rollout status deployment -l app.kubernetes.io/instance=karpenter-external --timeout=180s
+	@echo ""
+	@echo "Next: the checklist under 'First live run' in ../docs/karpenter-migration-plan.md"
+	@echo "  # once: a Secret with the provider's keys, then the account that names it"
+	@echo "  kubectl -n $(KARPENTER_NS) create secret generic vultr-creds --from-literal=VULTR_API_KEY=..."
+	@echo "  kubectl apply -f $(KARPENTER_DIR)/examples/accounts.yaml   # edit first"
+	@echo "  kubectl get provideraccounts                               # READY must be True"
+	@echo "  kubectl apply -f $(KARPENTER_DIR)/examples/cpu-pool.yaml"
+	@echo "  kubectl get externalnodeclasses,nodepools"
+	@echo "  make test-cpu"
+	@echo "  kubectl -n $(KARPENTER_NS) logs -f deploy/karpenter-external"
+
+.PHONY: aws-karpenter
+aws-karpenter: hub-context ## Install AWS's Karpenter beside ours. Needs `aws_karpenter = true` in terraform.tfvars
+	@# Brings Karpenter's own CRDs, so install karpenter-external after it with
+	@#   make karpenter KARPENTER_CORE_CRDS=skip
+	@# It rents nothing by being here: it acts only on NodePools that name an
+	@# EC2NodeClass, and ours only on those naming an ExternalNodeClass.
+	@#
+	@# One replica and small requests: the hub's nodes are small, and the
+	@# chart's defaults (2 replicas, 1 CPU each) would not fit.
+	@cluster="$(call tf_out,cluster_name)"; \
+	queue="$(call tf_out,aws_karpenter_queue)"; \
+	[ -n "$$queue" ] || { echo "no aws_karpenter_queue output: set aws_karpenter = true in terraform.tfvars and run make tf-apply"; exit 1; }; \
+	helm upgrade --install karpenter oci://public.ecr.aws/karpenter/karpenter \
+	  --version $(AWS_KARPENTER_VERSION) \
+	  --namespace kube-system \
+	  --set-string settings.clusterName="$$cluster" \
+	  --set-string settings.interruptionQueue="$$queue" \
+	  --set-string serviceAccount.name=karpenter \
+	  --set replicas=1 \
+	  --set controller.resources.requests.cpu=200m \
+	  --set controller.resources.requests.memory=512Mi \
+	  --set controller.resources.limits.memory=512Mi \
+	  --wait --timeout 5m
+	kubectl get crd nodepools.karpenter.sh nodeclaims.karpenter.sh ec2nodeclasses.karpenter.k8s.aws
+
 .PHONY: next-steps
 next-steps: ## Print the manual steps that remain
 	@echo ""
 	@echo "══════════════════════════════════════════════════════════════════════"
-	@echo " Hub is up."
+	@echo " Hub is up, and Karpenter is running on it. It rents nothing yet."
 	@echo "══════════════════════════════════════════════════════════════════════"
 	@echo ""
-	@echo " 1. PROVIDER SECRET (nothing secret lives in this repo)"
-	@for s in $(PROVIDER_SECRETS); do \
-	  kubectl get secret $$s -n $(AUTOSCALER_NS) >/dev/null 2>&1 \
-	    && echo "      ✓ $$s" || echo "      ✗ $$s — see README 'Secrets'"; \
-	done
+	@echo " 1. PROVIDER KEYS, as Secrets in $(KARPENTER_NS) (nothing secret lives"
+	@echo "    in this repo). One per account you rent from:"
+	@echo "      kubectl -n $(KARPENTER_NS) create secret generic vultr-creds \\"
+	@echo "        --from-literal=VULTR_API_KEY=..."
+	@echo "      kubectl -n $(KARPENTER_NS) create secret generic ovh-creds \\"
+	@echo "        --from-literal=OVH_APPLICATION_KEY=... \\"
+	@echo "        --from-literal=OVH_APPLICATION_SECRET=... \\"
+	@echo "        --from-literal=OVH_CONSUMER_KEY=..."
 	@echo ""
-	@echo "    Rented machines need no secret from you: each is its own K3s"
-	@echo "    cluster and publishes its kubeconfig here on first boot."
+	@echo " 2. THE ACCOUNTS that name them (edit a copy first; accounts.local.yaml"
+	@echo "    is gitignored):"
+	@echo "      kubectl apply -f $(KARPENTER_DIR)/examples/accounts.yaml"
+	@echo "      kubectl get provideraccounts          # READY must be True"
 	@echo ""
-	@echo " 2. The operator image comes from GHCR, published by CI:"
-	@echo "    ghcr.io/haptikos/external-node-autoscaler:$(IMAGE_TAG)"
+	@echo " 3. POOLS. The two the test targets below select:"
+	@echo "      kubectl apply -f $(KARPENTER_DIR)/examples/ovh-cpu-pool.yaml   # cpu-dryrun"
+	@echo "      kubectl apply -f $(KARPENTER_DIR)/examples/gpu-pool.yaml       # gpu"
+	@echo "      kubectl get externalnodeclasses,nodepools"
 	@echo ""
-	@echo " CHECK:"
-	@echo "      kubectl get nodes -l liqo.io/type=virtual-node"
-	@echo "      kubectl get foreignclusters"
-	@echo "      kubectl -n $(INFERENCE_NS) get pods -w"
+	@echo " 4. DEMAND:"
+	@echo "      make test-cpu       rents a CPU machine"
+	@echo "      make test-gpu       RENTS A GPU MACHINE"
+	@echo "      make test-cleanup"
+	@echo ""
+	@echo " WATCH:"
+	@echo "      kubectl -n $(KARPENTER_NS) logs -f deploy/karpenter-external"
+	@echo "      kubectl get nodeclaims -w"
+	@echo "      kubectl get nodes -l liqo.io/type=virtual-node -L karpenter.sh/nodepool"
+	@echo ""
+	@egress="$(call tf_out,hub_egress_ips)"; \
+	if [ -n "$$egress" ]; then \
+	  echo " The hub leaves through: $$egress"; \
+	  echo " Rented machines admit only that address. A provider key with an IP"; \
+	  echo " allowlist needs it too."; \
+	else \
+	  echo " NOTE: no stable hub egress address (public-subnet mode): rented"; \
+	  echo "       machines admit 6443/tcp and the WireGuard ports from ANY source."; \
+	  echo "       Set use_private_subnets = true to pin them."; \
+	fi
 	@echo ""
 
 ################################################################################
@@ -296,38 +378,40 @@ next-steps: ## Print the manual steps that remain
 down: drain uninstall-charts liqo-uninstall tf-destroy ## Full teardown, in the only safe order
 
 .PHONY: drain
-drain: ## Remove demand and let the autoscaler release rented machines before the hub dies
-	@# First, always. The autoscaler is the only thing that hands rented machines
+drain: ## Remove demand and let Karpenter release rented machines before the hub dies
+	@# First, always. Karpenter is the only thing that hands rented machines
 	@# back, and it dies with the cluster: destroy the hub while a machine is
 	@# peered and that machine keeps running, and billing, with nothing alive to
-	@# reap it.
+	@# release it.
+	@#
+	@# Deleting the pools deletes their NodeClaims, and Karpenter drains,
+	@# unpeers and releases each machine while it is still alive to do so.
 	@echo "== draining rented capacity (up to $(DRAIN_TIMEOUT)s) =="
 	@if ! kubectl cluster-info >/dev/null 2>&1; then \
 	  echo "   hub unreachable — skipping (check your providers for orphaned instances by hand)"; exit 0; \
 	fi; \
 	helm uninstall inference --namespace $(INFERENCE_NS) >/dev/null 2>&1 || true; \
-	if helm status external-node-autoscaler --namespace $(AUTOSCALER_NS) >/dev/null 2>&1; then \
-	  helm upgrade external-node-autoscaler $(AUTOSCALER_CHART) \
-	    --namespace $(AUTOSCALER_NS) --reuse-values \
-	    --set config.idleSeconds=0 --set config.drain=true \
-	    >/dev/null 2>&1 || true; \
+	if kubectl get crd nodeclaims.karpenter.sh >/dev/null 2>&1; then \
+	  kubectl delete nodepools.karpenter.sh --all --wait=false >/dev/null 2>&1 || true; \
 	  deadline=$$(( $$(date +%s) + $(DRAIN_TIMEOUT) )); \
 	  while [ $$(date +%s) -lt $$deadline ]; do \
-	    n=$$(kubectl get nodes -l liqo.io/type=virtual-node --no-headers 2>/dev/null | wc -l | tr -d ' '); \
-	    [ "$$n" = "0" ] && { echo "   all virtual nodes released"; break; }; \
-	    echo "   $$n virtual node(s) left..."; sleep 15; \
+	    n=$$(kubectl get nodeclaims.karpenter.sh --no-headers 2>/dev/null | wc -l | tr -d ' '); \
+	    [ "$$n" = "0" ] && { echo "   all NodeClaims released"; break; }; \
+	    echo "   $$n NodeClaim(s) left..."; sleep 15; \
 	  done; \
-	  n=$$(kubectl get nodes -l liqo.io/type=virtual-node --no-headers 2>/dev/null | wc -l | tr -d ' '); \
-	  [ "$$n" = "0" ] || echo "   WARNING: $$n virtual node(s) still present — CHECK YOUR PROVIDERS FOR RUNNING INSTANCES"; \
+	  n=$$(kubectl get nodeclaims.karpenter.sh --no-headers 2>/dev/null | wc -l | tr -d ' '); \
+	  [ "$$n" = "0" ] || echo "   WARNING: $$n NodeClaim(s) still present — CHECK YOUR PROVIDERS FOR RUNNING INSTANCES"; \
 	else \
-	  echo "   no autoscaler release — nothing to drain"; \
+	  echo "   Karpenter is not installed — nothing to drain"; \
 	fi
 
 .PHONY: uninstall-charts
 uninstall-charts: ## helm uninstall the in-cluster charts (best effort)
 	@echo "== uninstalling charts =="
 	@helm uninstall inference --namespace $(INFERENCE_NS) 2>/dev/null || true
-	@helm uninstall external-node-autoscaler --namespace $(AUTOSCALER_NS) 2>/dev/null || true
+	@helm uninstall karpenter-external --namespace $(KARPENTER_NS) 2>/dev/null || true
+	@# AWS's own Karpenter, when `make aws-karpenter` put it there.
+	@helm uninstall karpenter --namespace kube-system 2>/dev/null || true
 	@# Only the aws-load-balancer-controller can delete the ALB behind this
 	@# Ingress, through a finalizer. `helm uninstall` does not wait for it and
 	@# tf-destroy kills the controller, leaving an ALB that bills and a security
@@ -341,7 +425,7 @@ uninstall-charts: ## helm uninstall the in-cluster charts (best effort)
 	fi
 	@kubectl delete namespace $(GATEWAY_NS) --ignore-not-found --timeout=120s 2>/dev/null || true
 	@kubectl delete namespace $(INFERENCE_NS) --ignore-not-found --timeout=120s 2>/dev/null || true
-	@kubectl delete namespace $(AUTOSCALER_NS) --ignore-not-found --timeout=120s 2>/dev/null || true
+	@kubectl delete namespace $(KARPENTER_NS) --ignore-not-found --timeout=120s 2>/dev/null || true
 
 .PHONY: liqo-uninstall
 liqo-uninstall: ## Unpeer then remove Liqo (best effort)
@@ -358,6 +442,26 @@ liqo-uninstall: ## Unpeer then remove Liqo (best effort)
 	fi; \
 	helm uninstall liqo --namespace $(LIQO_NAMESPACE) 2>/dev/null || true
 
+.PHONY: tf-destroy-cluster
+tf-destroy-cluster: uninstall-charts
+	@# The addons are listed explicitly rather than left to dependency expansion.
+	@# They are separate resources that only reference the cluster through its
+	@# name, so a plan targeting module.eks alone can leave them in state
+	@# pointing at a cluster that no longer exists.
+	@echo "== terraform destroy: node group + addons + cluster =="
+	@[ -d "$(TF_DIR)/.terraform" ] || $(TF) init -input=false
+	$(TF) destroy -auto-approve -input=false \
+	  -target=module.eks_managed_node_group \
+	  -target=aws_eks_addon.vpc_cni \
+	  -target=aws_eks_addon.kube_proxy \
+	  -target=aws_eks_addon.coredns \
+	  -target=aws_eks_addon.pod_identity_agent \
+	  -target=module.eks
+	@echo ""
+	@echo "kept: module.vpc and the ECR repository with the pushed controller"
+	@echo "image. Remove the rest with:"
+	@echo "  make tf-destroy"
+
 .PHONY: tf-destroy
 tf-destroy: ## terraform destroy
 	@echo "== terraform destroy =="
@@ -371,8 +475,9 @@ tf-destroy: ## terraform destroy
 .PHONY: test-cpu
 test-cpu: ## Apply the inference chart CPU-only: a machine gets rented, no GPU. Rents a CPU MACHINE.
 	@# The cheap half of test-gpu: the same loop -- Pending pod, rent, K3s + Liqo
-	@# join, peer, Running, idle, reap -- against a 2 vCPU box that joins in about
-	@# two minutes. Prove the plumbing here before spending on an accelerator.
+	@# join, peer, Running, empty, released -- against a 2 vCPU box that joins in
+	@# about three and a half minutes. Prove the plumbing here before spending
+	@# on an accelerator.
 	@#
 	@# vLLM is turned OFF explicitly, not defensively: vllm.enabled defaults to
 	@# TRUE, so a CPU test that only set cpu.enabled would also rent a GPU.
@@ -384,13 +489,14 @@ test-cpu: ## Apply the inference chart CPU-only: a machine gets rented, no GPU. 
 	  --set cpu.replicas=$(CPU_REPLICAS)
 	@echo ""
 	@echo "Watch it work:"
-	@echo "  kubectl -n $(AUTOSCALER_NS) logs -f deploy/external-node-autoscaler"
+	@echo "  kubectl -n $(KARPENTER_NS) logs -f deploy/karpenter-external"
 	@echo "  kubectl -n $(INFERENCE_NS) get pods -l app=cpu-demand -w"
-	@echo "  kubectl get nodes -l liqo.io/type=virtual-node -L external-node-autoscaler/pool"
+	@echo "  kubectl get nodeclaims -w"
+	@echo "  kubectl get nodes -l liqo.io/type=virtual-node -L karpenter.sh/nodepool"
 	@echo ""
 	@echo "What to check:"
 	@echo "  * the pod stays Pending until a machine joins -- that IS the demand"
-	@echo "  * the pool column reads cpu-dryrun, not gpu"
+	@echo "  * the nodepool column reads cpu-dryrun, not gpu"
 	@echo "  * once Running, a timestamp lands every 5s and names the machine:"
 	@echo "      kubectl -n $(INFERENCE_NS) logs -f deploy/cpu-demand -c heartbeat"
 	@echo "    Liqo proxies that stream from the rented box, so a ticking clock"
@@ -399,13 +505,12 @@ test-cpu: ## Apply the inference chart CPU-only: a machine gets rented, no GPU. 
 	@echo "      kubectl -n $(INFERENCE_NS) port-forward svc/cpu-demand-svc 8080:8080"
 	@echo "      curl -s -o /dev/null -w '%{http_code}\n' localhost:8080   # 200"
 	@echo ""
-	@echo "  CPU_REPLICAS=4 make test-cpu   one pod per machine: exercises the"
-	@echo "                                 pool's OVH -> Vultr fall-through"
-	@echo "  make test-cleanup              release them and watch the reap"
+	@echo "  CPU_REPLICAS=4 make test-cpu   one pod per machine, so four machines"
+	@echo "  make test-cleanup              turn it off and watch them released"
 
 .PHONY: test-gpu
 test-gpu: ## Apply the inference chart: vLLM asks for a GPU and one gets rented. RENTS A GPU MACHINE.
-	@# The autoscaler is NOT reconfigured. Pools are declared permanently and an
+	@# Karpenter is NOT reconfigured. Pools are declared permanently and an
 	@# idle pool rents nothing, so the demand is entirely vLLM's nodeSelector plus
 	@# its nvidia.com/gpu request -- exactly what a real workload would do.
 	@echo "== vLLM on -- THIS RENTS A GPU MACHINE =="
@@ -416,20 +521,22 @@ test-gpu: ## Apply the inference chart: vLLM asks for a GPU and one gets rented.
 	  --set cpu.enabled=false
 	@echo ""
 	@echo "Watch it work:"
-	@echo "  kubectl -n $(AUTOSCALER_NS) logs -f deploy/external-node-autoscaler"
+	@echo "  kubectl -n $(KARPENTER_NS) logs -f deploy/karpenter-external"
 	@echo "  kubectl -n $(INFERENCE_NS) get pods -w"
-	@echo "  kubectl get nodes -l liqo.io/type=virtual-node -L external-node-autoscaler/pool"
+	@echo "  kubectl get nodeclaims -w"
+	@echo "  kubectl get nodes -l liqo.io/type=virtual-node -L karpenter.sh/nodepool"
 	@echo ""
 	@echo "What to check:"
 	@echo "  * the pod stays Pending until a machine joins -- that IS the demand"
-	@echo "  * exactly one machine appears, showing pool=gpu. A blank column means"
-	@echo "    the virtual node was never labelled."
+	@echo "  * exactly one machine appears, in pool gpu"
+	@echo "  * while nothing can be rented, 'kubectl describe pod' says why, in a"
+	@echo "    MachineTypeUnavailable event"
 	@echo "  * first start is slow: image and model weights download on a cold box."
 	@echo ""
-	@echo "  make test-cleanup    release it and watch the reap"
+	@echo "  make test-cleanup    turn it off and watch the machine released"
 
 .PHONY: test-cleanup
-test-cleanup: ## Turn the workloads off and wait for the machines to be reaped
+test-cleanup: ## Turn the workloads off and wait for the machines to be released
 	@# BOTH, always. `helm upgrade` re-renders from values.yaml plus these
 	@# --sets, so anything not named here reverts to its chart default — and
 	@# vllm.enabled defaults to TRUE. Dropping either flag from this line does
@@ -438,9 +545,10 @@ test-cleanup: ## Turn the workloads off and wait for the machines to be reaped
 	  --namespace $(INFERENCE_NS) --create-namespace \
 	  --set vllm.enabled=false \
 	  --set cpu.enabled=false
-	@echo "== waiting for the autoscaler to reap the machines =="
-	@# Not instant: the machine has to fall idle, then wait out idleSeconds
-	@# before the operator releases it.
+	@echo "== waiting for Karpenter to release the machines =="
+	@# Not instant: a machine has to be empty for its pool's consolidateAfter
+	@# before Karpenter releases it. Raise DRAIN_TIMEOUT for a pool that waits
+	@# longer than the default covers.
 	@deadline=$$(( $$(date +%s) + $(DRAIN_TIMEOUT) )); \
 	while [ $$(date +%s) -lt $$deadline ]; do \
 	  n=$$(kubectl get nodes -l liqo.io/type=virtual-node --no-headers 2>/dev/null | wc -l | tr -d ' '); \
@@ -448,5 +556,5 @@ test-cleanup: ## Turn the workloads off and wait for the machines to be reaped
 	  echo "   $$n virtual node(s) left..."; sleep 15; \
 	done; \
 	n=$$(kubectl get nodes -l liqo.io/type=virtual-node --no-headers 2>/dev/null | wc -l | tr -d ' '); \
-	[ "$$n" = "0" ] || echo "   WARNING: $$n still present -- check idleSeconds, then your provider console"
+	[ "$$n" = "0" ] || echo "   WARNING: $$n still present -- check the pools' consolidateAfter, then your provider console"
 

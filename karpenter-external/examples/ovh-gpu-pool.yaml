@@ -1,0 +1,57 @@
+# The GPU pool of gpu-pool.yaml with OVH's A10 only: one account, one region,
+# one machine type, at most one machine. For testing the GPU path at OVH
+# without a fallback renting something else in its place.
+#
+# The NodePool has the same name and labels as gpu-pool.yaml's, so the
+# experiment's `make test-gpu` workload (vLLM) selects it unchanged.
+#
+# Needs the ProviderAccount `ovh` from accounts.yaml.
+#
+# A10s at OVH run out. While there is none the pod waits and the controller
+# asks OVH for one every minute, so it is rented soon after one appears.
+apiVersion: byon.haptikos.io/v1alpha1
+kind: ExternalNodeClass
+metadata:
+  name: gpu
+spec:
+  # Installs the NVIDIA driver, container toolkit and device plugin. Most of
+  # the boot time of a GPU machine.
+  gpu: true
+  rentFrom:
+    - account: ovh
+      region: GRA11
+---
+apiVersion: karpenter.sh/v1
+kind: NodePool
+metadata:
+  name: gpu
+spec:
+  template:
+    metadata:
+      labels:
+        byon/pool: gpu
+        # Required by Liqo; see cpu-pool.yaml.
+        liqo.io/type: virtual-node
+    spec:
+      nodeClassRef:
+        group: byon.haptikos.io
+        kind: ExternalNodeClass
+        name: gpu
+      taints:
+        # Without this a pod naming no pool could land here and rent a GPU.
+        - key: byon/pool
+          value: gpu
+          effect: NoSchedule
+        - key: virtual-node.liqo.io/not-allowed
+          value: "true"
+          effect: NoExecute
+      requirements:
+        - key: node.kubernetes.io/instance-type
+          operator: In
+          values: [a10-45]   # 1x A10, 30 vCPU, 42 GB
+      expireAfter: Never
+  disruption:
+    consolidationPolicy: WhenEmpty
+    consolidateAfter: 10m
+  limits:
+    nvidia.com/gpu: "1"

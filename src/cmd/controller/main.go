@@ -1,6 +1,4 @@
-// Karpenter core, linked as a library, with our CloudProvider plugged in.
-// Everything about WHO needs a machine lives upstream; this binary only adds
-// how one is made.
+// Karpenter core as a library, with our CloudProvider plugged in.
 //
 // The wiring in main() is adapted from kwok/main.go in sigs.k8s.io/karpenter
 // v1.15.1, Copyright The Kubernetes Authors, licensed under the Apache
@@ -32,8 +30,7 @@ import (
 	"github.com/haptikos/external-node-autoscaler/src/pkg/liqo"
 )
 
-// peering is everything the hub can do to a machine's Liqo peering, assembled
-// from the three things that do it.
+// peering combines the Liqo operations teardown needs.
 type peering struct {
 	*liqo.Hub
 	liqo.Probe
@@ -48,27 +45,21 @@ func env(name, fallback string) string {
 }
 
 func main() {
-	// The name events carry in their "From" column, and the client's user
-	// agent. Karpenter's default is "karpenter", which is also what AWS's
-	// says: on a hub that runs both, nobody could tell whose event it is.
+	// Event source and user agent; distinct from AWS Karpenter's "karpenter".
 	operator.AppName = "external-node-autoscaler"
 	ctx, op := operator.NewOperator()
 
 	namespace := env("SYSTEM_NAMESPACE", "kube-system")
 
-	// No default. It is the mark that says which machines at a provider are
-	// this cluster's, and the cleanup releases marked machines that have no
-	// NodeClaim: two clusters sharing an account under one name would each
-	// release the other's.
+	// Required: it marks this cluster's machines, and cleanup releases marked
+	// machines without a NodeClaim.
 	clusterName := env("CLUSTER_NAME", "")
 	if clusterName == "" {
 		fmt.Fprintln(os.Stderr, "CLUSTER_NAME is not set (chart value config.clusterName). It must be unique among the clusters renting from the same provider accounts.")
 		os.Exit(1)
 	}
 
-	// liqoctl will not use in-cluster credentials by itself. Outside a
-	// cluster (`make run`) it is left to find a kubeconfig the kubectl way,
-	// which is the one this process is already using.
+	// In cluster, liqoctl needs a kubeconfig written for it.
 	liqoctl := &liqo.Liqoctl{
 		Bin:       env("LIQOCTL_BIN", "liqoctl"),
 		Namespace: env("LIQO_NAMESPACE", "liqo"),
@@ -79,14 +70,11 @@ func main() {
 		lo.Must0(liqo.WriteInClusterKubeconfig(liqoctl.HubKubeconfig))
 	}
 
-	// Read straight from the API server: nothing here is worth a
-	// cluster-wide watch, and a cached read of a Secret would start one.
+	// Uncached; a cached Secret read would watch all Secrets.
 	reader := op.Manager.GetAPIReader()
 	hub := &liqo.Hub{Reader: reader, Writer: op.GetClient()}
 
-	// Where machines are rented is ProviderAccount objects, and their keys
-	// are read from Secrets when used. Nothing about a provider is fixed at
-	// startup, so nothing about one can stop the controller starting.
+	// Accounts and keys are read on use, never at startup.
 	registry := &accounts.Registry{
 		Accounts:  op.GetClient(),
 		Secrets:   reader,
@@ -98,12 +86,10 @@ func main() {
 		Namespace:   namespace,
 		LiqoVersion: env("LIQO_VERSION", "v1.2.0"),
 		Events:      op.EventRecorder,
-		// How long a machine type is avoided, at most, after "no stock" and
-		// after any other failure.
+		// Max avoidance after "no stock" and after other failures.
 		StockLimit: lo.Must(time.ParseDuration(env("NO_STOCK_MAX_WAIT", byon.DefaultStockLimit.String()))),
 		FaultLimit: lo.Must(time.ParseDuration(env("FAILED_MAX_WAIT", byon.DefaultFaultLimit.String()))),
-		// Space or comma separated. Empty is valid: with no stable egress
-		// address to pin, machines admit the hub from any source.
+		// Space or comma separated; empty admits any source.
 		HubEgressIPs: strings.FieldsFunc(os.Getenv("HUB_EGRESS_IPS"), func(r rune) bool { return r == ',' || r == ' ' }),
 	})
 	cloudProvider := overlay.Decorate(undecorated, op.GetClient(), op.InstanceTypeStore)

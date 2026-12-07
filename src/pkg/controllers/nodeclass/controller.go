@@ -1,7 +1,5 @@
-// Package nodeclass keeps ExternalNodeClass.status honest. Karpenter will not
-// launch from a NodePool until its NodeClass reports Ready, so this is where
-// a bad NodeClass is caught: as a condition with a message on the object,
-// before anything is rented, rather than as a failed launch afterwards.
+// Package nodeclass sets ExternalNodeClass Ready, which Karpenter requires
+// before launching, so a bad class shows before anything is rented.
 package nodeclass
 
 import (
@@ -17,16 +15,13 @@ import (
 	"github.com/haptikos/external-node-autoscaler/src/pkg/apis/v1alpha1"
 )
 
-// Validator answers what only a provider can: are there credentials, does the
-// region exist, does the image resolve.
+// Validator checks credentials, region and image with the provider.
 type Validator interface {
 	Validate(context.Context, *v1alpha1.ExternalNodeClass) error
 }
 
-// A NodeClass that failed is looked at again soon, because the usual causes
-// (a missing API key, an unreachable API) get fixed without the object
-// changing. One that passed is re-checked now and then, since a region or an
-// image can stop existing.
+// Failed classes are rechecked soon (fixes happen elsewhere); healthy ones
+// now and then.
 const (
 	retryInvalid = time.Minute
 	recheckValid = 30 * time.Minute
@@ -50,7 +45,6 @@ func (c *Controller) Reconcile(ctx context.Context, req reconcile.Request) (reco
 
 	requeue := recheckValid
 	if err := c.validator.Validate(ctx, nodeClass); err != nil {
-		// The error text is the only thing telling anyone what to fix.
 		nodeClass.StatusConditions().SetFalse(v1alpha1.ConditionValidated, "Invalid", err.Error())
 		requeue = retryInvalid
 	} else {

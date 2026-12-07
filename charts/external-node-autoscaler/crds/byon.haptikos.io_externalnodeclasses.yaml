@@ -51,45 +51,37 @@ spec:
           spec:
             description: |-
               ExternalNodeClassSpec says where a pool's machines are rented and what they
-              boot with. A NodePool references exactly one NodeClass, so the rentFrom
-              list is what lets a single pool choose between providers, accounts and
-              regions on price and stock.
+              boot with.
             properties:
               gpu:
                 description: |-
-                  GPU installs the NVIDIA driver, container toolkit and device plugin on
-                  the machine, and holds the node back until a GPU is allocatable. Leave
-                  false for CPU pools: it is most of the boot time.
+                  GPU installs the NVIDIA driver, container toolkit and device plugin,
+                  and waits until a GPU is allocatable. Most of the boot time.
                 type: boolean
               rentFrom:
                 description: |-
-                  RentFrom is every place this pool may rent a machine. Karpenter takes
-                  the cheapest machine type that fits across all of them, and moves on
-                  to the next when one has no stock.
+                  RentFrom is every place this pool may rent from. The cheapest fitting
+                  machine type across all of them wins; out of stock moves to the next.
                 items:
                   description: |-
-                    RentFrom is one account in one region. Machine types are not listed here:
-                    they are the NodePool's `node.kubernetes.io/instance-type` requirement.
+                    RentFrom is one account in one region. Machine types come from the
+                    NodePool's `node.kubernetes.io/instance-type` requirement.
                   properties:
                     account:
-                      description: |-
-                        Account names a ProviderAccount. An account may be listed once per
-                        region.
+                      description: Account names a ProviderAccount, once per region.
                       maxLength: 253
                       minLength: 1
                       type: string
                     image:
                       description: |-
-                        Image picks the operating system by substring match against the
-                        provider's list for the region. Defaults to "Ubuntu 24.04".
+                        Image is matched by substring against the provider's images.
+                        Defaults to "Ubuntu 24.04".
                       minLength: 1
                       type: string
                     region:
                       description: |-
-                        Region in the provider's own spelling: a Vultr region id such as
-                        "ewr", an OVH region name such as "GRA11". Machine types, images and
-                        stock all differ per region. On nodes it is the standard
-                        topology.kubernetes.io/zone label.
+                        Region in the provider's spelling ("ewr" for Vultr, "GRA11" for OVH).
+                        On nodes it is the topology.kubernetes.io/zone label.
                       pattern: ^[A-Za-z0-9-]{2,16}$
                       type: string
                   required:
@@ -105,10 +97,8 @@ spec:
                 x-kubernetes-list-type: map
               reserved:
                 description: |-
-                  Reserved is what every machine keeps for itself (k3s and Liqo's control
-                  plane) and does not offer to pods. Defaults to 700m CPU and 1536Mi.
-                  Changing it affects machines rented afterwards; running ones keep what
-                  they were rented with.
+                  Reserved is kept for k3s and Liqo, not offered to pods. Defaults to
+                  700m CPU and 1536Mi. Applies to machines rented afterwards.
                 properties:
                   cpu:
                     anyOf:
@@ -125,9 +115,8 @@ spec:
                 type: object
               sshAllowedFrom:
                 description: |-
-                  SSHAllowedFrom is the addresses or CIDRs the machine's firewall admits
-                  to SSH, when sshPublicKeys is set. Empty admits any source. Without
-                  keys SSH is closed and this is ignored.
+                  SSHAllowedFrom is the addresses or CIDRs admitted to SSH when
+                  sshPublicKeys is set. Empty admits any source.
                 items:
                   pattern: ^([0-9]{1,3}\.){3}[0-9]{1,3}(/([0-9]|[12][0-9]|3[0-2]))?$
                   type: string
@@ -135,9 +124,8 @@ spec:
                 type: array
               sshPublicKeys:
                 description: |-
-                  SSHPublicKeys are authorized for the default user on every machine.
-                  For debugging a box that will not join; nothing depends on them.
-                  Without any, the machine's firewall keeps SSH closed.
+                  SSHPublicKeys are authorized for the default user, for debugging.
+                  Without any, SSH stays closed.
                 items:
                   type: string
                 maxItems: 20

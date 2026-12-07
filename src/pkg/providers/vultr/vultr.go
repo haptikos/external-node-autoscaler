@@ -19,47 +19,31 @@ import (
 )
 
 const (
-	// DefaultOSName is resolved to an os_id by substring match when a
-	// NodeClass names neither an OS nor an id.
+	// DefaultOSName is used when a NodeClass names no OS.
 	DefaultOSName = "Ubuntu 24.04"
 
-	// unassignedIP is Vultr's word for "still provisioning, no address yet".
-	// It is NOT an empty string, and a literal 0.0.0.0 reaching a kubeconfig
-	// is a peering that fails on connect and reads like a network fault.
+	// unassignedIP is Vultr's "no address yet"; it must never reach a
+	// kubeconfig.
 	unassignedIP = "0.0.0.0"
 
-	// `gpu_brand` is on EVERY plan, carrying this string when there is no
-	// GPU. So it is not a truthiness test.
+	// `gpu_brand` is on every plan; this value means no GPU.
 	noGPU = "none"
 
-	// provision.sh installs the NVIDIA driver, container toolkit and device
-	// plugin. An AMD plan needs ROCm and a different plugin, so it cannot
-	// advertise nvidia.com/gpu whatever the count says.
+	// Only NVIDIA is supported by provision.sh.
 	nvidia = "nvidia"
 
-	// A plan with no local disk. Renting one means creating a block volume
-	// first, passing it at instance-create, and deleting it afterwards: a
-	// second resource with its own lifecycle, which leaks and keeps billing
-	// if a teardown misses it. Not supported. `local_and_block_storage` is
-	// fine, it has a local disk to boot from.
+	// A plan with no local disk needs a separately managed block volume:
+	// not supported.
 	blockOnly = "block_storage"
 
 	// Plans change rarely; stock is tracked separately by the caller.
 	catalogTTL = 30 * time.Minute
 )
 
-// gpuPerFlavor is an OVERRIDE for flavors whose GPU count the API does not
-// give. Consulted before the API, so an entry also fixes one it gets wrong.
-//
-// Vultr's `vcg` plans report `gpu_count`; its `vdm` plans (dedicated metal,
-// whole cards) report only `gpu_brand`. A GPU flavor with no count and no
-// entry here is offered WITHOUT a GPU, so no GPU pod is ever placed on it.
-// Add entries as they are confirmed against a real node's allocatable.
+// gpuPerFlavor overrides the API's GPU count; `vdm` plans report none. A GPU
+// plan with no count and no entry is offered without a GPU.
 var gpuPerFlavor = map[string]int{
-	// NOT YET CONFIRMED on a real node. Vultr's plan list (2026-11-12) gives
-	// brand NVIDIA and no count; the name says 16 GB, which is one of the
-	// four GPUs of an A16 board. Whether the stock driver can drive it is
-	// what the first rented one will show.
+	// Unconfirmed: one 16 GB GPU of an A16 board, by the name.
 	"vcg-a16-6c-60g-16vram": 1,
 }
 
@@ -68,8 +52,7 @@ type Flavor struct {
 	Name     string
 	CPU      int
 	MemoryMB int64
-	// GPUs is NVIDIA devices Kubernetes will see. 0 for a CPU flavor and for
-	// a GPU flavor this provider cannot drive or cannot size.
+	// GPUs Kubernetes will see; 0 when this provider cannot drive or size it.
 	GPUs        int
 	HourlyPrice float64
 }
@@ -96,9 +79,7 @@ type plan struct {
 	GPUBrand    string   `json:"gpu_brand"`
 	StorageType string   `json:"storage_type"`
 	Locations   []string `json:"locations"`
-	// A STRING, and a FRACTION for shared GPUs: "1/4" of an A40 is a real
-	// value in this field. json.RawMessage because some plans omit it and
-	// nothing promises it never arrives as a number.
+	// A string, fractional for shared GPUs ("1/4"), sometimes absent.
 	GPUCount json.RawMessage `json:"gpu_count"`
 }
 
@@ -117,12 +98,9 @@ type instance struct {
 // Provider is one Vultr account.
 type Provider struct {
 	client *client
-	// tag marks the instances this cluster's controller created. An account
-	// can be shared, and every cleanup path acts on what List returns, so
-	// List must never hand back somebody else's machine.
+	// tag marks this cluster's instances; List returns only those.
 	tag string
-	// identity is a fingerprint of the API key: enough to notice two
-	// accounts configured with the same one.
+	// identity is a fingerprint of the API key.
 	identity string
 
 	mu        sync.Mutex
@@ -131,9 +109,8 @@ type Provider struct {
 	osIDs     map[string]int64
 }
 
-// New returns a provider for the account `token` belongs to. clusterName
-// separates this cluster's machines from any other cluster renting from the
-// same account.
+// New returns a provider for token's account. clusterName marks this
+// cluster's machines.
 func New(apiURL, token, clusterName string) *Provider {
 	sum := sha256.Sum256([]byte(apiURL + "\x00" + token))
 	return &Provider{client: newClient(apiURL, token), tag: "byon-cluster-" + clusterName, osIDs: map[string]int64{},
@@ -148,12 +125,8 @@ func (p *plan) gpuBrand() string {
 	return brand
 }
 
-// gpuCount is whole devices, or 0 when the API does not say or says a
-// fraction.
-//
-// A fraction is not rounded to 1. The guest of a working vGPU does see one
-// device, but provision.sh installs the stock apt driver, which cannot drive
-// vGPU at all, so such a machine would never finish booting.
+// gpuCount is whole devices, else 0. A vGPU fraction is 0: the stock driver
+// cannot drive vGPU.
 func (p *plan) gpuCount() int {
 	text := strings.Trim(strings.TrimSpace(string(p.GPUCount)), `"`)
 	if text == "" || text == "null" || strings.Contains(text, "/") {
@@ -170,9 +143,7 @@ func (p *plan) fractionalGPU() bool {
 	return strings.Contains(string(p.GPUCount), "/")
 }
 
-// needsBlockStorage is true when the plan cannot boot without a block volume
-// supplied. Vultr answers a create for one with "One or more block devices
-// are required", a genuinely bad request rather than a shortage.
+// needsBlockStorage is true when the plan cannot boot without a block volume.
 func (p *plan) needsBlockStorage() bool {
 	return strings.ToLower(strings.TrimSpace(p.StorageType)) == blockOnly
 }
@@ -181,8 +152,7 @@ func (p *plan) hourlyPrice() float64 {
 	if p.HourlyCost > 0 {
 		return p.HourlyCost
 	}
-	// Vultr caps a month at 672 billed hours; dividing by the calendar
-	// average keeps flavors in the right ORDER, which is all Karpenter needs.
+	// Approximate; only the order matters to Karpenter.
 	return p.MonthlyCost / 730
 }
 
@@ -193,8 +163,7 @@ func (p *Provider) catalog(ctx context.Context) ([]plan, error) {
 		return p.plans, nil
 	}
 	var plans []plan
-	// `type=all` matters: the default response omits whole families, and a
-	// GPU plan missing from the catalog looks exactly like one out of stock.
+	// Without type=all whole families, including GPU plans, are missing.
 	err := p.client.getAll(ctx, "/plans", url.Values{"type": {"all"}}, func(page []byte) error {
 		var body struct {
 			Plans []plan `json:"plans"`
@@ -206,9 +175,7 @@ func (p *Provider) catalog(ctx context.Context) ([]plan, error) {
 		return nil
 	})
 	if err != nil {
-		// A stale catalog beats none: prices and sizes rarely move, and
-		// failing here would stop Karpenter scheduling onto machines it
-		// already has.
+		// A stale catalog beats none.
 		if p.plans != nil {
 			log.FromContext(ctx).Error(err, "refreshing the Vultr plan catalog failed; using the previous one")
 			return p.plans, nil
@@ -219,13 +186,8 @@ func (p *Provider) catalog(ctx context.Context) ([]plan, error) {
 	return plans, nil
 }
 
-// Flavors returns what can be rented in region. `gpu` says whether machines
-// will have the NVIDIA stack installed: without it a GPU plan exposes no
-// device, so it is offered with none.
-//
-// A plan this provider cannot boot is left out rather than offered and
-// failed: Karpenter would otherwise pick it, fail the launch, and pick it
-// again.
+// Flavors returns what can be rented in region; without gpu a GPU plan is
+// offered with no GPU. Plans that cannot boot here are left out.
 func (p *Provider) Flavors(ctx context.Context, region string, gpu bool) ([]Flavor, error) {
 	plans, err := p.catalog(ctx)
 	if err != nil {
@@ -238,8 +200,7 @@ func (p *Provider) Flavors(ctx context.Context, region string, gpu bool) ([]Flav
 			continue
 		}
 		brand := pl.gpuBrand()
-		// Not merely unsized: an AMD card gets no working driver at all, and
-		// a fractional vGPU never finishes booting.
+		// AMD and fractional vGPUs never finish booting.
 		if brand != "" && (brand != nvidia || pl.fractionalGPU()) {
 			continue
 		}
@@ -256,8 +217,7 @@ func (p *Provider) Flavors(ctx context.Context, region string, gpu bool) ([]Flav
 	return out, nil
 }
 
-// HasRegion reports whether any plan is sold in region, which is as close as
-// the plan catalog gets to "this region exists".
+// HasRegion reports whether any plan is sold in region.
 func (p *Provider) HasRegion(ctx context.Context, region string) (bool, error) {
 	plans, err := p.catalog(ctx)
 	if err != nil {
@@ -271,8 +231,7 @@ func (p *Provider) HasRegion(ctx context.Context, region string) (bool, error) {
 	return false, nil
 }
 
-// OSID resolves an operating system name to Vultr's id by substring match.
-// The OS list is global, so the answer is cached for the process.
+// OSID resolves an OS name to Vultr's id by substring match, cached.
 func (p *Provider) OSID(ctx context.Context, name string) (int64, error) {
 	if name == "" {
 		name = DefaultOSName
@@ -308,8 +267,7 @@ func (p *Provider) OSID(ctx context.Context, name string) (int64, error) {
 		return 0, fmt.Errorf("image %q matches no Vultr OS", name)
 	}
 	if len(matches) > 1 {
-		// Ambiguity is worth a line: picking the first is a coin flip
-		// between, say, an image with and without cloud-init preloaded.
+		// Ambiguous: the first match may be the wrong image.
 		log.FromContext(ctx).Info("image matches more than one Vultr OS; using the first. Make the name more specific to pin one",
 			"image", name, "matches", len(matches), "using", matches[0].Name)
 	}
@@ -319,8 +277,7 @@ func (p *Provider) OSID(ctx context.Context, name string) (int64, error) {
 
 // CreateInput is one machine to rent.
 type CreateInput struct {
-	// Name is applied verbatim as label and hostname. It is the machine's
-	// identity everywhere, and a provider that renames it breaks teardown.
+	// Name is used verbatim as label and hostname; teardown relies on it.
 	Name   string
 	Plan   string
 	Region string
@@ -329,8 +286,7 @@ type CreateInput struct {
 	UserData string
 }
 
-// Create rents one machine. A refusal for lack of stock satisfies
-// IsCapacityError.
+// Create rents one machine. Out of stock satisfies IsCapacityError.
 func (p *Provider) Create(ctx context.Context, in CreateInput) (*Instance, error) {
 	payload := map[string]any{
 		"region":   in.Region,
@@ -339,18 +295,12 @@ func (p *Provider) Create(ctx context.Context, in CreateInput) (*Instance, error
 		"label":    in.Name,
 		"hostname": in.Name,
 		"tags":     []string{p.tag},
-		// Base64, where some providers take the document raw. Wrong,
-		// cloud-init sees garbage and the machine boots into nothing, which
-		// looks like a broken provision script.
+		// Vultr wants base64.
 		"user_data": base64.StdEncoding.EncodeToString([]byte(in.UserData)),
-		// +20% per instance and Vultr's deploy form offers it by default.
-		// Worthless here: a rented machine holds nothing worth restoring.
-		// The strings are the API's, not booleans: false would be neither
-		// value and the account default would apply.
+		// Backups cost +20% and are useless here. The API wants strings.
 		"backups":     "disabled",
 		"enable_ipv6": false,
-		// SSH keys are already in the cloud-config, so Vultr's own sshkey_id
-		// mechanism would mean pre-uploading them for no gain.
+		// SSH keys are in the cloud-config.
 	}
 	var body struct {
 		Instance instance `json:"instance"`
@@ -378,11 +328,8 @@ func (p *Provider) Get(ctx context.Context, id string) (*Instance, error) {
 	return toInstance(&body.Instance), nil
 }
 
-// List returns every instance this cluster's controller created.
-//
-// Filtered here on the tag, whatever the API was asked: the result drives
-// deletion, and somebody else's machine in a shared account must never be in
-// it.
+// List returns this cluster's instances, filtered on the tag here too: the
+// result drives deletion.
 func (p *Provider) List(ctx context.Context) ([]*Instance, error) {
 	var out []*Instance
 	err := p.client.getAll(ctx, "/instances", nil, func(page []byte) error {
@@ -405,8 +352,7 @@ func (p *Provider) List(ctx context.Context) ([]*Instance, error) {
 	return out, nil
 }
 
-// Delete releases the machine. One that is already gone is not an error: the
-// caller's job is to reach a state, not to be the one that got there.
+// Delete releases the machine. Already gone is not an error.
 func (p *Provider) Delete(ctx context.Context, id string) error {
 	err := p.client.do(ctx, http.MethodDelete, "/instances/"+url.PathEscape(id), nil, nil, nil)
 	if IsNotFound(err) {
@@ -421,17 +367,14 @@ func toInstance(i *instance) *Instance {
 		Name:   i.Label,
 		Plan:   i.Plan,
 		Region: i.Region,
-		// Two fields, because they disagree in the case that matters: an
-		// instance can be status=active with server_status=none while it is
-		// still installing.
+		// status=active with server_status=none is still installing.
 		Status:  i.Status + "/" + i.ServerStatus,
 		IP:      publicIPv4(i.MainIP),
 		Created: created(i.DateCreated),
 	}
 }
 
-// publicIPv4 is the address the hub will dial, or "" while Vultr has not
-// assigned one. `main_ip` is 0.0.0.0 for a pending instance, not absent.
+// publicIPv4 is the address the hub dials, or "" while unassigned.
 func publicIPv4(mainIP string) string {
 	addr := strings.TrimSpace(mainIP)
 	if addr == unassignedIP {
@@ -440,8 +383,8 @@ func publicIPv4(mainIP string) string {
 	return addr
 }
 
-// created parses Vultr's RFC 3339 timestamp. Unknown reads as "just now", so
-// anything timing the machine out gives it the full window.
+// created parses Vultr's timestamp; unknown reads as "now", the safe side
+// for timeouts.
 func created(stamp string) time.Time {
 	t, err := time.Parse(time.RFC3339, stamp)
 	if err != nil {

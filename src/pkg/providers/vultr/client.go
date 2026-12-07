@@ -1,6 +1,5 @@
-// Package vultr rents Cloud Compute and Cloud GPU instances from Vultr.
-//
-// No SDK: the API is REST with a bearer token, and this makes five calls.
+// Package vultr rents Cloud Compute and Cloud GPU instances from Vultr's
+// REST API.
 package vultr
 
 import (
@@ -18,8 +17,7 @@ import (
 
 const DefaultAPIURL = "https://api.vultr.com/v2"
 
-// APIError is a non-2xx from the API, carrying the status so callers can
-// branch and Vultr's own message, which is usually the whole diagnosis.
+// APIError is a non-2xx response with Vultr's message.
 type APIError struct {
 	Status  int
 	Message string
@@ -35,21 +33,14 @@ func IsNotFound(err error) bool {
 	return errors.As(err, &apiErr) && apiErr.Status == http.StatusNotFound
 }
 
-// IsAuthError reports Vultr rejecting the caller rather than the request: a
-// bad key, or a key whose access control list does not include the address
-// the call came from. No other plan or region would fare better. Only 401:
-// Vultr answers 403 for a single plan the account has no access to.
+// IsAuthError reports a rejected key or caller IP (401; a 403 is per plan).
 func IsAuthError(err error) bool {
 	var apiErr *APIError
 	return errors.As(err, &apiErr) && apiErr.Status == http.StatusUnauthorized
 }
 
-// IsCapacityError reports Vultr refusing to rent right now, rather than a
-// real fault: a shortage must not read like an outage.
-//
-// The status alone is not enough. A plan with no stock in a region is a 400
-// or a 503 with a plain message, but 400 also covers a genuinely bad request,
-// which must not be mistaken for a market condition.
+// IsCapacityError reports a shortage rather than a fault. The status is not
+// enough: 400 also covers bad requests, so the message is checked.
 func IsCapacityError(err error) bool {
 	var apiErr *APIError
 	if !errors.As(err, &apiErr) {
@@ -127,7 +118,6 @@ func (c *client) do(ctx context.Context, method, path string, query url.Values, 
 		}
 		return &APIError{Status: resp.StatusCode, Message: message}
 	}
-	// A 204, or any empty body, is success with nothing to decode.
 	if out == nil || len(raw) == 0 {
 		return nil
 	}
@@ -137,12 +127,8 @@ func (c *client) do(ctx context.Context, method, path string, query url.Values, 
 	return nil
 }
 
-// getAll reads every page of a list endpoint, following meta.links.next, and
-// calls add with each page's raw body.
-//
-// Not optional: an account with more than one page of instances would
-// otherwise hide the rest from every cleanup path, leaving machines running
-// and billing with nothing tracking them.
+// getAll calls add with every page of a list endpoint; a missed page would
+// hide machines from cleanup.
 func (c *client) getAll(ctx context.Context, path string, query url.Values, add func(page []byte) error) error {
 	cursor := ""
 	for {

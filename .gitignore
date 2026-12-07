@@ -18,10 +18,9 @@ src/bin/
 terraform.tfvars
 crash.log
 
-# The test hub's ProviderAccounts: an OVH project id is not secret, but it is
-# yours and not to be shared.
+# The test hub's ProviderAccounts.
 **/accounts.local.yaml
-# Other local, environment-specific values, same rule.
+# Other local, environment-specific values.
 **/values.local.yaml
 
 # Kubeconfigs. The K3s one in particular is a credential.

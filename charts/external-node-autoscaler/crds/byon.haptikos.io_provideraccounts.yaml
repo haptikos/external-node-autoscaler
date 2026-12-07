@@ -58,18 +58,15 @@ spec:
             type: object
           spec:
             description: |-
-              ProviderAccountSpec is one account at one provider: everything about it
-              that is not a secret, and where the secret part is.
-
-              Two ProviderAccounts must not point at the same real account (the same
-              Vultr API key, the same OVH project). The second one is refused.
+              ProviderAccountSpec is one account at one provider and where its secret
+              is. A second ProviderAccount for the same real account is refused.
             properties:
               credentialsSecret:
                 description: |-
                   CredentialsSecret names a Secret in the controller's namespace.
                   vultr: the key VULTR_API_KEY.
                   ovh: OVH_APPLICATION_KEY, OVH_APPLICATION_SECRET, OVH_CONSUMER_KEY.
-                  It is read when used, so replacing a key needs no restart.
+                  Read on use; no restart needed.
                 minLength: 1
                 type: string
               ovh:
@@ -79,8 +76,8 @@ spec:
                   endpoint:
                     default: ovh-eu
                     description: |-
-                      Endpoint is an OVH API name ("ovh-eu", "ovh-ca", "ovh-us") or a full
-                      API URL. It is which OVH API to talk to, not a region.
+                      Endpoint is an OVH API name ("ovh-eu", "ovh-ca", "ovh-us") or URL,
+                      not a region.
                     minLength: 1
                     type: string
                   project:
@@ -90,8 +87,8 @@ spec:
                     type: string
                   subsidiary:
                     description: |-
-                      Subsidiary selects the price list ("FR", "DE", "CA", ...). Defaults to
-                      the endpoint's own.
+                      Subsidiary selects the price list ("FR", "DE"...); defaults to the
+                      endpoint's.
                     type: string
                 required:
                 - project

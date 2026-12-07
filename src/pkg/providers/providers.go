@@ -1,8 +1,5 @@
-// Package providers is the contract between the Karpenter CloudProvider and a
-// place machines can be rented. Everything provider-specific stays behind it:
-// the CloudProvider picks a flavor on price and stock, and never learns how
-// any one provider names a region, an image or an error. Nor does a provider
-// learn what a NodeClass looks like: it is handed plain values.
+// Package providers is the interface between the CloudProvider and a cloud.
+// Everything provider-specific stays behind it.
 package providers
 
 import (
@@ -11,8 +8,7 @@ import (
 	"time"
 )
 
-// ErrNotFound is what Get returns once the provider no longer has the
-// machine.
+// ErrNotFound is returned by Get once the machine is gone.
 var ErrNotFound = errors.New("the provider has no such machine")
 
 // Flavor is one machine type as Kubernetes will see it.
@@ -20,11 +16,9 @@ type Flavor struct {
 	Name        string
 	CPU         int
 	MemoryBytes int64
-	// GPUs is NVIDIA devices Kubernetes will see. 0 for a CPU flavor, and
-	// for a GPU flavor when the NodeClass does not install the driver.
+	// GPUs Kubernetes will see: 0 without the NVIDIA driver.
 	GPUs int
-	// HourlyPrice in the provider's billing currency. Providers bill in
-	// different currencies and nothing converts them: the comparison across
+	// HourlyPrice in the provider's currency, unconverted, so comparing
 	// providers is approximate.
 	HourlyPrice float64
 }
@@ -39,8 +33,8 @@ type Machine struct {
 	// IP is the address the hub dials. Empty is normal for a fresh machine.
 	IP      string
 	Created time.Time
-	// Failed is why the provider says this machine will never boot, in its
-	// own words. The instance still exists and still has to be deleted.
+	// Failed is the provider's reason the machine will never boot. It still
+	// has to be deleted.
 	Failed string
 }
 
@@ -52,13 +46,12 @@ const (
 	Fault RefusalKind = iota
 	// Capacity: no stock, or a quota. A market condition, not an error.
 	Capacity
-	// Auth: the credentials were rejected. No other flavor would fare
-	// better at this provider.
+	// Auth: credentials rejected; no other flavor would do better.
 	Auth
 )
 
-// Refusal is the provider answering and saying no. An error from Create that
-// is NOT a Refusal means the provider could not be reached at all.
+// Refusal is the provider saying no. Any other Create error means it could
+// not be reached.
 type Refusal struct {
 	Kind RefusalKind
 	Err  error
@@ -88,23 +81,19 @@ type CreateInput struct {
 type Provider interface {
 	// Type is the kind of provider ("vultr", "ovh").
 	Type() string
-	// Identity names the real account behind the credentials, without
-	// revealing them. Two Providers with one identity see the same
-	// machines, which must never be configured: each would take the
-	// other's for its own.
+	// Identity names the real account without revealing credentials. Two
+	// Providers with one identity would take each other's machines.
 	Identity() string
-	// Validate is everything about a place that only the provider's API
-	// can check.
+	// Validate checks a place against the provider's API.
 	Validate(ctx context.Context, place Place) error
-	// Flavors is what can be rented in region. gpu says whether the machine
-	// will have the NVIDIA driver; without it no flavor reports a GPU.
+	// Flavors is what can be rented in region. Without gpu (the NVIDIA
+	// driver) no flavor reports a GPU.
 	Flavors(ctx context.Context, region string, gpu bool) ([]Flavor, error)
 	// Create rents one machine and boots it into in.UserData.
 	Create(ctx context.Context, in CreateInput) (*Machine, error)
 	// Get returns ErrNotFound once the machine is gone.
 	Get(ctx context.Context, id string) (*Machine, error)
-	// List returns ONLY machines this cluster's controller rented. Every
-	// cleanup path acts on it, and an account can be shared.
+	// List returns only this cluster's machines; accounts can be shared.
 	List(ctx context.Context) ([]*Machine, error)
 	// Delete releases a machine. One that is already gone is not an error.
 	Delete(ctx context.Context, id string) error

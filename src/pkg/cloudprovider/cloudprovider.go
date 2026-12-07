@@ -1,10 +1,7 @@
-// Package cloudprovider is what Karpenter calls to make a machine exist.
-//
-// Karpenter decides that a machine is needed and which types would do. This
-// package picks one, rents it, and boots it into the join bootstrap. From
-// there the joiner (Step 3 of docs/karpenter-migration-plan.md) peers it; a
-// machine rented here that nothing peers never becomes a node, and Karpenter
-// deletes it at its 15 minute registration deadline.
+// Package cloudprovider implements Karpenter's CloudProvider: it picks an
+// instance type, rents it and boots it into the join bootstrap. The join
+// controller then peers it; an unpeered machine is deleted by Karpenter at
+// its registration deadline.
 package cloudprovider
 
 import (
@@ -36,23 +33,18 @@ import (
 )
 
 const (
-	// ProviderIDPrefix + account + "/" + the provider's own instance id.
-	// The account, not the provider type: it is what says whose credentials
-	// can reach the machine.
-	// The joiner writes the same string to the virtual node's
-	// spec.providerID, and that match is the ONLY thing tying a Node to its
-	// NodeClaim.
+	// ProviderIDPrefix + account + "/" + instance id. The join controller
+	// writes the same string to the virtual node; it is the only link between
+	// a Node and its NodeClaim.
 	ProviderIDPrefix = "byon://"
 
-	// ProviderLabel and AccountLabel are on every instance type, NodeClaim
-	// and node: which kind of provider the machine is rented from ("ovh"),
-	// and which ProviderAccount. A NodePool or a pod can require either the
-	// way it would a zone.
+	// ProviderLabel ("ovh") and AccountLabel (ProviderAccount name) are on
+	// every instance type, NodeClaim and node, so pools and pods can select
+	// on them.
 	ProviderLabel = v1alpha1.Group + "/provider"
 	AccountLabel  = v1alpha1.Group + "/account"
 
-	// Managed is the `managed-by` value on everything this controller
-	// creates on the hub.
+	// Managed is the `managed-by` label value on objects created on the hub.
 	Managed = "external-node-autoscaler"
 	// NodeClaimLabel names the NodeClaim a credentials Secret belongs to.
 	NodeClaimLabel = v1alpha1.Group + "/nodeclaim"
@@ -63,53 +55,48 @@ const (
 	SecretServerCA   = "server-ca.crt"
 )
 
-// Config is what every machine is booted with, whatever the pool.
+// Config applies to every machine, whatever the pool.
 type Config struct {
 	// Namespace holds one credentials Secret per machine.
 	Namespace string
 	// LiqoVersion must match the hub's Liqo and the liqoctl in the image.
 	LiqoVersion string
-	// HubEgressIPs, when set, are the only sources a machine's firewall
-	// admits to its k3s API and WireGuard ports.
+	// HubEgressIPs, when set, are the only sources the machine's firewall
+	// admits to k3s and WireGuard.
 	HubEgressIPs []string
 	// StockLimit and FaultLimit cap how long a flavor is avoided in one
-	// account and region after it had no stock, or failed for another
-	// reason. A FaultLimit of zero means the default. A StockLimit of zero
-	// means "no stock" is never avoided: it is asked for on every attempt.
+	// account and region after "no stock" or another failure. FaultLimit 0
+	// means the default; StockLimit 0 means never avoid.
 	StockLimit time.Duration
 	FaultLimit time.Duration
-	// Events, when set, is where a NodePool is told that a machine type it
-	// asks for cannot be rented right now.
+	// Events, when set, reports unrentable machine types on NodePools.
 	Events events.Recorder
 }
 
 func init() {
-	// Unregistered, Karpenter treats a requirement on the label as a custom
-	// label to stamp on nodes rather than a property of the instance type.
+	// Otherwise Karpenter treats them as custom node labels, not instance
+	// type properties.
 	v1.WellKnownLabels = v1.WellKnownLabels.Insert(ProviderLabel, AccountLabel)
 }
 
 type CloudProvider struct {
 	kubeClient client.Client
-	// accounts is where machines can be rented, by ProviderAccount name.
-	accounts accounts.Source
-	cfg      Config
-	soldOut  *soldOut
+	accounts   accounts.Source
+	cfg        Config
+	soldOut    *soldOut
 
 	// secrets reads straight from the API server; see writeCredentials.
 	secrets client.Reader
-	// peering is nil when there is no Liqo to talk to (unit tests of
-	// renting). Teardown then only releases the machine.
+	// peering is nil in tests; teardown then only releases the machine.
 	peering Peering
 
 	mu         sync.Mutex
 	unpeerings map[string]*unpeering
 	// failed is provider ids already counted as a failed build.
 	failed map[string]bool
-	// unrentable is, per NodePool, what was last reported as impossible to
-	// rent.
+	// unrentable is the last unrentable summary reported per NodePool.
 	unrentable map[string]string
-	// podsTold is when the pods waiting for a NodePool were last told so.
+	// podsTold is when a NodePool's waiting pods were last given an event.
 	podsTold map[string]time.Time
 	now      func() time.Time
 }
@@ -134,9 +121,8 @@ type place struct {
 
 func (p place) key() string { return p.account + "/" + p.Region }
 
-// placesFor is where nodeClass can rent right now, in its own order. An
-// entry whose account cannot be used is left out and reported: the others
-// can still rent. Validate is what makes such a NodeClass not Ready.
+// placesFor is where nodeClass can rent now. Entries with an unusable
+// account are skipped and returned as errors.
 func (c *CloudProvider) placesFor(ctx context.Context, nodeClass *v1alpha1.ExternalNodeClass) ([]place, []error) {
 	var out []place
 	var unusable []error
@@ -178,12 +164,9 @@ func (c *CloudProvider) nodeClass(ctx context.Context, name string) (*v1alpha1.E
 	return nodeClass, nil
 }
 
-// Validate is everything about a NodeClass that only a provider can check.
-// The NodeClass status controller turns the answer into its Ready condition,
-// so a mistake shows on the object before anything is rented.
-//
-// Every entry must check out. A NodeClass that is half usable would rent
-// from one place while looking as if it could fall back to the other.
+// Validate checks a NodeClass against its providers; the result becomes its
+// Ready condition. Every entry must pass, so a class never looks like it can
+// fall back to a place it cannot use.
 func (c *CloudProvider) Validate(ctx context.Context, nodeClass *v1alpha1.ExternalNodeClass) error {
 	if len(nodeClass.Spec.RentFrom) == 0 {
 		return fmt.Errorf("spec.rentFrom is empty; name at least one account and region")
@@ -235,9 +218,8 @@ func (c *CloudProvider) Create(ctx context.Context, nodeClaim *v1.NodeClaim) (*v
 		return nil, fmt.Errorf("reading instance types, %w", err)
 	}
 
-	// Create can be called twice for one NodeClaim: Karpenter retries when
-	// it fails to record the first answer. Renting again would leave two
-	// machines with one name and only one of them tracked.
+	// Karpenter may call Create twice for one NodeClaim; adopt the machine
+	// from the first call instead of renting a second.
 	listed := map[string]bool{}
 	for _, pl := range places {
 		if listed[pl.account] {
@@ -256,15 +238,9 @@ func (c *CloudProvider) Create(ctx context.Context, nodeClaim *v1.NodeClaim) (*v
 		}
 	}
 
-	// The NodeClaim lists every instance type that would do; which one to
-	// rent, and where, is ours to pick. Cheapest first across every account
-	// and region, and only those big enough for the pods this machine is
-	// for, so a stock shortage falls back UP and never to a machine too
-	// small to run them.
-	//
-	// The instance type's own requirements are checked by hand:
-	// InstanceTypes.Compatible only looks at offerings (zone, capacity type)
-	// and would let through a type the NodeClaim never listed.
+	// Cheapest first across every account and region. The type's own
+	// requirements are checked here because Offerings.Compatible only looks
+	// at zone and capacity type.
 	reqs := scheduling.NewNodeSelectorRequirementsWithMinValues(nodeClaim.Spec.Requirements...)
 	type candidate struct {
 		it       *cloudprovider.InstanceType
@@ -280,18 +256,15 @@ func (c *CloudProvider) Create(ctx context.Context, nodeClaim *v1.NodeClaim) (*v
 		}
 	}
 	if len(candidates) == 0 {
-		// Out of stock must not read like an outage: Karpenter drops this
-		// NodeClaim and tries again, where any other error is retried in
-		// place.
+		// Karpenter drops the NodeClaim and retries; other errors retry in place.
 		return nil, cloudprovider.NewInsufficientCapacityError(fmt.Errorf("no instance type in stock satisfies the nodeclaim"))
 	}
 	sort.SliceStable(candidates, func(i, j int) bool {
 		return candidates[i].offering.Price < candidates[j].offering.Price
 	})
 
-	// CAs first, machine second. The controller can then reach a cluster
-	// that has not booted yet, and a machine that never boots leaves nothing
-	// behind but a Secret the NodeClaim owns.
+	// Credentials before the machine, so a machine that never boots leaves
+	// only a Secret the NodeClaim owns.
 	files, creds, err := pki.Generate()
 	if err != nil {
 		return nil, fmt.Errorf("generating machine certificates, %w", err)
@@ -301,9 +274,8 @@ func (c *CloudProvider) Create(ctx context.Context, nodeClaim *v1.NodeClaim) (*v
 	}
 
 	var faults []error
-	// An account that cannot be reached, or rejects the credentials, is
-	// skipped for the rest of this attempt: its other flavors and regions
-	// would fail the same way, and another account may still have a machine.
+	// An unreachable or unauthorized account is skipped for the rest of the
+	// attempt; its other offerings would fail the same way.
 	skip := map[string]bool{}
 	for _, cand := range candidates {
 		account := cand.offering.Requirements.Get(AccountLabel).Any()
@@ -334,16 +306,13 @@ func (c *CloudProvider) Create(ctx context.Context, nodeClaim *v1.NodeClaim) (*v
 		logger := log.FromContext(ctx).WithValues("account", account, "instance-type", cand.it.Name, "region", pl.Region)
 		var refusal *providers.Refusal
 		if !errors.As(err, &refusal) || refusal.Kind == providers.Auth {
-			// About the account, not the flavor. Marking flavors sold out
-			// here would bury the real message under "no stock" next time.
+			// An account problem: don't mark the flavor sold out.
 			logger.Error(err, "account cannot rent")
 			faults = append(faults, fmt.Errorf("account %s: %w", account, err))
 			skip[account] = true
 			continue
 		}
-		// Next candidate either way: every refusal here is per flavor, and
-		// the fallback is the point. Remembered, so Karpenter stops choosing
-		// it for a while.
+		// Per-flavor refusal: remember it and try the next candidate.
 		if refusal.Kind == providers.Capacity {
 			why := whyCapacity(refusal)
 			avoided := c.soldOut.mark(account, pl.Region, cand.it.Name, c.cfg.StockLimit, why)
@@ -351,9 +320,7 @@ func (c *CloudProvider) Create(ctx context.Context, nodeClaim *v1.NodeClaim) (*v
 			continue
 		}
 		logger = logger.WithValues("avoiding-for", c.soldOut.mark(account, pl.Region, cand.it.Name, c.cfg.FaultLimit, whyRefused).String())
-		// The provider's own text is the diagnosis ("open a support request
-		// for access", "invalid os_id"), so it is passed on rather than
-		// classified. The one split kept is severity.
+		// The provider's text is the diagnosis; pass it on.
 		logger.Error(err, "provider refused the instance")
 		faults = append(faults, fmt.Errorf("account %s, %s: %w", account, cand.it.Name, err))
 	}
@@ -363,9 +330,8 @@ func (c *CloudProvider) Create(ctx context.Context, nodeClaim *v1.NodeClaim) (*v
 	return nil, cloudprovider.NewInsufficientCapacityError(fmt.Errorf("no stock for any of %d candidate(s)", len(candidates)))
 }
 
-// writeCredentials stores what the controller keeps for one machine. Owned by
-// the NodeClaim, so Kubernetes removes it when the NodeClaim is finally gone
-// and there is no reaping to write.
+// writeCredentials stores a machine's credentials in a Secret owned by the
+// NodeClaim, so it is garbage-collected with it.
 func (c *CloudProvider) writeCredentials(ctx context.Context, nodeClaim *v1.NodeClaim, creds *pki.Credentials) error {
 	secret := &corev1.Secret{
 		ObjectMeta: metav1.ObjectMeta{
@@ -385,13 +351,8 @@ func (c *CloudProvider) writeCredentials(ctx context.Context, nodeClaim *v1.Node
 			SecretServerCA:   creds.ServerCA,
 		},
 	}
-	// Create, and replace if it is already there: a retried Create must not
-	// be stopped by the Secret from the attempt before it, and whichever
-	// machine held the old credentials was never rented.
-	//
-	// Deliberately never READ through this client. It is cache-backed, and
-	// one Get of a Secret starts a watch on every Secret in the cluster,
-	// which would need cluster-wide read access to all of them.
+	// Replace a Secret left by a failed earlier attempt. Never read Secrets
+	// through this cache-backed client: one Get starts a cluster-wide watch.
 	err := c.kubeClient.Create(ctx, secret)
 	if apierrors.IsAlreadyExists(err) {
 		err = c.kubeClient.Update(ctx, secret)
@@ -420,11 +381,8 @@ func (c *CloudProvider) toNodeClaim(account, provider string, m *providers.Machi
 	}
 	for _, it := range instanceTypes {
 		if it.Name == m.Flavor {
-			// Both are what is left after the reserve, not the machine's
-			// size. A Liqo virtual node reports the capacity it was given
-			// at peering as capacity AND allocatable, and Karpenter compares
-			// the node's capacity with this: stating the full machine here
-			// fails that check for the life of every node.
+			// Allocatable for both: a Liqo virtual node reports its peered
+			// size as capacity, and Karpenter compares the two.
 			nodeClaim.Status.Capacity = it.Allocatable()
 			nodeClaim.Status.Allocatable = it.Allocatable()
 		}
@@ -449,28 +407,23 @@ func (c *CloudProvider) machine(ctx context.Context, id string) (string, provide
 	return account, r, m, err
 }
 
-// MachineFailedError is a rented machine the provider gave up on building.
-// Waiting will not help; the NodeClaim has to go so another is rented.
+// MachineFailedError is a machine the provider failed to build; its
+// NodeClaim must be replaced.
 type MachineFailedError struct {
 	Reason string
 }
 
 func (e *MachineFailedError) Error() string { return e.Reason }
 
-// Address is where the hub reaches the machine's k3s API. Empty with no error
-// is normal for a machine that was just rented: the provider has not assigned
-// an address yet. A machine the provider failed to build is a
-// MachineFailedError.
+// Address is the machine's k3s API address, empty until the provider assigns
+// one. A failed build returns MachineFailedError.
 func (c *CloudProvider) Address(ctx context.Context, id string) (string, error) {
 	account, _, m, err := c.machine(ctx, id)
 	if err != nil {
 		return "", err
 	}
 	if m.Failed != "" {
-		// Otherwise the replacement asks for the same flavor in the same
-		// place and fails the same way.
-		// Marked once per machine: this is asked again until its
-		// NodeClaim is gone.
+		// Avoid the flavor so the replacement goes elsewhere; once per machine.
 		c.mu.Lock()
 		counted := c.failed[id]
 		c.failed[id] = true
@@ -501,10 +454,8 @@ func (c *CloudProvider) List(ctx context.Context) ([]*v1.NodeClaim, error) {
 	for _, account := range names {
 		r, err := c.accounts.Get(ctx, account)
 		if err != nil {
-			// Nothing partial: Karpenter deletes NodeClaims it does not
-			// find in this list. But an account nothing was ever rented
-			// from (a Secret not created yet) has nothing to leave out, and
-			// must not stop the others being listed.
+			// A partial list would make Karpenter delete NodeClaims, unless
+			// the account has none.
 			inUse, listErr := c.accountInUse(ctx, account)
 			if listErr != nil {
 				return nil, listErr
@@ -542,8 +493,7 @@ func (c *CloudProvider) accountInUse(ctx context.Context, account string) (bool,
 func (c *CloudProvider) GetInstanceTypes(ctx context.Context, nodePool *v1.NodePool) ([]*cloudprovider.InstanceType, error) {
 	nodeClass, err := c.nodeClass(ctx, nodePool.Spec.Template.Spec.NodeClassRef.Name)
 	if err != nil {
-		// A NodePool pointing at nothing has no instance types; Karpenter
-		// reports the missing NodeClass on the NodePool itself.
+		// Karpenter reports the missing NodeClass on the NodePool.
 		if apierrors.IsNotFound(err) {
 			return nil, nil
 		}
@@ -564,19 +514,9 @@ func (c *CloudProvider) Reboot(_ context.Context, _ *v1.NodeClaim, _ string) err
 	return cloudprovider.NewNodeRebootNotImplementedError()
 }
 
-// RepairPolicies only take effect with Karpenter's NodeRepair feature gate.
-// Karpenter leaves it off; the chart turns it on.
-//
-// A virtual node that stays NotReady this long is a machine that died or
-// lost its tunnel for good; either way its pods are not running. Replacing
-// it is the expensive answer, so the wait is long, and it must stay above
-// the hub's own 5 minute not-ready eviction so pods have already been moved
-// by the time the machine goes.
-//
-// The drain limit is zero: the machine is released without waiting for its
-// pods to be evicted. Left unset, a pod that refuses eviction (a
-// PodDisruptionBudget, do-not-disrupt) would keep a dead machine renting for
-// as long as it liked.
+// RepairPolicies need the NodeRepair feature gate (on in the chart). A node
+// NotReady for 10m (above the hub's 5m eviction) is replaced without draining,
+// so a PDB cannot keep a dead machine rented.
 func (c *CloudProvider) RepairPolicies() []cloudprovider.RepairPolicy {
 	noDrain := time.Duration(0)
 	return []cloudprovider.RepairPolicy{

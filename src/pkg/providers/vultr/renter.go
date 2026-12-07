@@ -11,7 +11,7 @@ import (
 // Type is the ProviderAccount type this package serves.
 const Type = "vultr"
 
-// Renter is the Vultr account in the shape the CloudProvider rents through.
+// Renter adapts Provider to providers.Provider.
 type Renter struct {
 	p *Provider
 }
@@ -43,9 +43,7 @@ func (r *Renter) Flavors(ctx context.Context, region string, gpu bool) ([]provid
 	for _, f := range flavors {
 		out = append(out, providers.Flavor{
 			Name: f.Name, CPU: f.CPU, GPUs: f.GPUs, HourlyPrice: f.HourlyPrice,
-			// Vultr's "MB" taken as decimal megabytes, as the Python
-			// operator does: the smaller reading, and a real machine
-			// reports less than its nominal memory anyway.
+			// Decimal MB: the smaller, safer reading.
 			MemoryBytes: f.MemoryMB * 1000 * 1000,
 		})
 	}
@@ -64,8 +62,7 @@ func (r *Renter) Create(ctx context.Context, in providers.CreateInput) (*provide
 	return machine(inst), nil
 }
 
-// refusal sorts a failed create. Vultr's own text is the diagnosis ("open a
-// support request for access", "invalid os_id"), so it is always passed on.
+// refusal sorts a failed create, keeping Vultr's message.
 func refusal(err error) error {
 	var apiErr *APIError
 	switch {

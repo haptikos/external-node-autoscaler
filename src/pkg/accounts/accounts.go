@@ -1,6 +1,5 @@
-// Package accounts turns ProviderAccount objects into providers that can
-// rent. Credentials are read from their Secrets when used, never at startup:
-// an account added, fixed or re-keyed takes effect without a restart.
+// Package accounts turns ProviderAccounts into providers. Secrets are read on
+// use, so account changes need no restart.
 package accounts
 
 import (
@@ -22,13 +21,12 @@ import (
 	"github.com/haptikos/external-node-autoscaler/src/pkg/providers/vultr"
 )
 
-// Source is the accounts machines can be rented from, by ProviderAccount
-// name.
+// Source is the accounts machines can be rented from, by name.
 type Source interface {
 	// Get returns the account's provider, or why it cannot be used.
 	Get(ctx context.Context, name string) (providers.Provider, error)
-	// Names is every account, usable or not, in a stable order. Cleanup
-	// must reach all of them, whatever NodeClasses name today.
+	// Names is every account, usable or not, in a stable order, so cleanup
+	// reaches all of them.
 	Names(ctx context.Context) ([]string, error)
 }
 
@@ -51,13 +49,11 @@ func (s Static) Names(context.Context) ([]string, error) {
 	return names, nil
 }
 
-// Factory builds the provider for one account from its spec and the contents
-// of its Secret.
+// Factory builds an account's provider from its spec and Secret.
 type Factory func(account *v1alpha1.ProviderAccount, secret map[string][]byte) (providers.Provider, error)
 
-// Factories is one Factory per ProviderAccount type. clusterName separates
-// this cluster's machines from any other cluster renting from the same
-// account.
+// Factories is one Factory per ProviderAccount type. clusterName marks this
+// cluster's machines in a shared account.
 func Factories(clusterName string) map[string]Factory {
 	value := func(secret map[string][]byte, key string) string { return strings.TrimSpace(string(secret[key])) }
 	return map[string]Factory{
@@ -87,12 +83,11 @@ func Factories(clusterName string) map[string]Factory {
 	}
 }
 
-// How stale the view of accounts and Secrets may be. Karpenter asks for
-// instance types every few seconds; the API server is not asked that often.
+// How stale the view of accounts and Secrets may be; Karpenter asks every
+// few seconds.
 const (
 	refreshAfter = 30 * time.Second
-	// A name nobody has heard of is usually an account created a moment
-	// ago, so it is looked for again sooner.
+	// An unknown name is usually a just-created account: look again sooner.
 	refreshUnknownAfter = 2 * time.Second
 )
 
@@ -101,8 +96,8 @@ type resolved struct {
 	err      error
 }
 
-// built is a provider kept across refreshes. Providers cache catalogs, and
-// one is only rebuilt when its account or its Secret actually changed.
+// built is a provider kept across refreshes (it caches catalogs), rebuilt
+// only when its account or Secret changes.
 type built struct {
 	fingerprint string
 	resolved
@@ -110,8 +105,7 @@ type built struct {
 
 // Registry is the Source backed by the cluster.
 type Registry struct {
-	// Accounts may come from a cache. Secrets must not: a cached read of one
-	// Secret starts a watch on all of them.
+	// Secrets must not be read through a cache: it would watch all of them.
 	Accounts  client.Reader
 	Secrets   client.Reader
 	Namespace string
@@ -158,8 +152,7 @@ func (r *Registry) Names(ctx context.Context) ([]string, error) {
 	return append([]string(nil), r.names...), nil
 }
 
-// Refresh drops what is remembered, so the next call reads the cluster. For
-// the controller that reports on an account the moment it changes.
+// Refresh drops the cached view, so the next call reads the cluster.
 func (r *Registry) Refresh() {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -174,8 +167,7 @@ func (r *Registry) refresh(ctx context.Context, maxAge time.Duration) error {
 	if err := r.Accounts.List(ctx, list); err != nil {
 		return fmt.Errorf("listing provider accounts, %w", err)
 	}
-	// Oldest first: of two accounts on one real account, the one that was
-	// there first keeps working.
+	// Oldest first: of two accounts on one real account, the first wins.
 	sort.Slice(list.Items, func(i, j int) bool {
 		a, b := &list.Items[i], &list.Items[j]
 		if !a.CreationTimestamp.Equal(&b.CreationTimestamp) {

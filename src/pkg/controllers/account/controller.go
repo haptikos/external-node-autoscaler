@@ -1,8 +1,5 @@
-// Package account keeps ProviderAccount.status honest and keeps an account
-// from being deleted while machines are still rented from it.
-//
-// A bad key shows here, on the account, before any NodeClass uses it; a
-// NodeClass naming an account that is not usable reports that in turn.
+// Package account reports ProviderAccount status and blocks deleting an
+// account while machines are rented from it.
 package account
 
 import (
@@ -21,16 +18,15 @@ import (
 	"github.com/haptikos/external-node-autoscaler/src/pkg/apis/v1alpha1"
 )
 
-// An account that failed is looked at again soon: the usual fix is to a
-// Secret, which changes nothing on this object. One that passed is
-// re-checked now and then, since a key can be revoked.
+// Failed accounts are rechecked soon (the fix is usually to the Secret);
+// healthy ones now and then, since keys get revoked.
 const (
 	retryInvalid = time.Minute
 	recheckValid = 10 * time.Minute
 	retryDelete  = 30 * time.Second
 )
 
-// Source is the accounts, plus a way to make the next read a fresh one.
+// Source is the accounts, plus forcing a fresh read.
 type Source interface {
 	accounts.Source
 	Refresh()
@@ -45,9 +41,8 @@ func NewController(kubeClient client.Client, source Source) *Controller {
 	return &Controller{kubeClient: kubeClient, accounts: source}
 }
 
-// check is whether the account can be used, proven by the one authenticated
-// call every provider has: listing this cluster's machines. It returns how
-// many there are.
+// check lists the account's machines, proving it usable, and returns the
+// count.
 func (c *Controller) check(ctx context.Context, name string) (int, error) {
 	provider, err := c.accounts.Get(ctx, name)
 	if err != nil {
@@ -63,7 +58,6 @@ func (c *Controller) Reconcile(ctx context.Context, req reconcile.Request) (reco
 		c.accounts.Refresh()
 		return reconcile.Result{}, client.IgnoreNotFound(err)
 	}
-	// This runs because the object changed, or to look again.
 	c.accounts.Refresh()
 
 	if !account.DeletionTimestamp.IsZero() {
@@ -78,7 +72,6 @@ func (c *Controller) Reconcile(ctx context.Context, req reconcile.Request) (reco
 	stored := account.DeepCopy()
 	requeue := recheckValid
 	if _, err := c.check(ctx, account.Name); err != nil {
-		// The error text is the only thing telling anyone what to fix.
 		account.StatusConditions().SetFalse(v1alpha1.ConditionCredentialsValid, "Unusable", err.Error())
 		requeue = retryInvalid
 	} else {
@@ -87,10 +80,8 @@ func (c *Controller) Reconcile(ctx context.Context, req reconcile.Request) (reco
 	return reconcile.Result{RequeueAfter: requeue}, c.patchStatus(ctx, stored, account)
 }
 
-// finalize lets the account go once nothing is rented from it. If that
-// cannot be established (the key no longer works), it stays, and says why:
-// removing the finalizer by hand is then a decision to stop tracking
-// whatever is still running there.
+// finalize releases the account once nothing is rented from it. If that
+// cannot be checked, it stays and says why.
 func (c *Controller) finalize(ctx context.Context, account *v1alpha1.ProviderAccount) (reconcile.Result, error) {
 	if !controllerutil.ContainsFinalizer(account, v1alpha1.AccountFinalizer) {
 		return reconcile.Result{}, nil

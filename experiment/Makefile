@@ -43,6 +43,11 @@ GATEWAY_NS          ?= inference-gw
 # a change can be tried before it is committed or published.
 AUTOSCALER_NS       ?= external-node-autoscaler
 AUTOSCALER_TAG      ?= dev
+# How long an out-of-stock machine type is skipped before it is asked for
+# again (the chart's config.noStockMaxWait, default 1m). 0 here: no wait, an
+# attempt on every provisioning cycle (every few seconds while a pod waits),
+# one NodeClaim and one refused request each time.
+NO_STOCK_MAX_WAIT   ?= 0
 # Karpenter's feature gates. Empty keeps the chart's default, NodeRepair=true.
 KARPENTER_GATES     ?=
 # "skip" leaves NodePool/NodeClaim CRDs alone, for a hub that already runs
@@ -281,6 +286,7 @@ autoscaler: hub-context ## Install/upgrade external-node-autoscaler from the ECR
 	  --set-string config.liqoVersion="$(LIQO_VERSION)" \
 	  --set-string config.liqoNamespace="$(LIQO_NAMESPACE)" \
 	  --set-string config.hubEgressIps="$$egress" \
+	  --set-string config.noStockMaxWait="$(NO_STOCK_MAX_WAIT)" \
 	  $(if $(KARPENTER_GATES),--set-string config.featureGates="$(KARPENTER_GATES)")
 	@# The tag is reused on every build, so an unchanged release would keep
 	@# running the old image. Restarting makes it pull.

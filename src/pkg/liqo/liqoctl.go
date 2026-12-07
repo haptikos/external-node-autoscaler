@@ -1,9 +1,6 @@
-// Package liqo connects a rented machine to the hub by running liqoctl.
-//
-// liqoctl runs as a subprocess on purpose. `liqoctl peer` is three phases
-// (network, authentication, offloading) that each need both kubeconfigs open
-// at once, and importing Liqo as a Go library would pin Kubernetes libraries
-// a minor version behind the ones Karpenter needs.
+// Package liqo peers machines with the hub by running liqoctl as a
+// subprocess; importing Liqo would pin older Kubernetes libraries than
+// Karpenter needs.
 package liqo
 
 import (
@@ -33,11 +30,9 @@ const (
 
 // Liqoctl runs the liqoctl binary against the hub.
 type Liqoctl struct {
-	// Bin is the liqoctl binary. Its version must match the hub's Liqo and
-	// the one each machine installs.
+	// Bin is the liqoctl binary, same version as the hub's and machines' Liqo.
 	Bin string
-	// HubKubeconfig is passed as --kubeconfig. Empty lets liqoctl find one
-	// the kubectl way, which is right when running outside the cluster.
+	// HubKubeconfig is passed as --kubeconfig; empty uses kubectl's lookup.
 	HubKubeconfig string
 	// Namespace is where Liqo is installed, on the hub and on every machine.
 	Namespace string
@@ -45,13 +40,9 @@ type Liqoctl struct {
 	Timeout time.Duration
 }
 
-// WriteInClusterKubeconfig writes a kubeconfig for the pod's own service
-// account to path. liqoctl loads kubeconfigs the kubectl way and will not
-// pick up in-cluster credentials on its own.
-//
-// It references the token FILE rather than embedding the token: the projected
-// token is rotated about hourly, and a copy made at startup would stop
-// working while the pod is still running.
+// WriteInClusterKubeconfig writes a kubeconfig for the pod's service account,
+// which liqoctl does not pick up itself. It points at the token file, which
+// is rotated hourly.
 func WriteInClusterKubeconfig(path string) error {
 	host, port := os.Getenv("KUBERNETES_SERVICE_HOST"), os.Getenv("KUBERNETES_SERVICE_PORT")
 	if host == "" {
@@ -75,27 +66,16 @@ func WriteInClusterKubeconfig(path string) error {
 	return os.WriteFile(path, cfg, 0o600)
 }
 
-// Peer connects the machine behind remoteKubeconfig to the hub and asks Liqo
-// for a virtual node advertising `resources`.
-//
-// Liqo names the ResourceSlice, and so the virtual node, after the machine's
-// cluster id, which provision.sh set to the machine's name. Nothing here
-// chooses the node's name.
-//
-// It blocks until liqoctl finishes, up to Timeout. Cancelling ctx kills it;
-// liqoctl tears nothing down on the way out, so a retry picks up where the
-// handshake stopped.
+// Peer peers the machine behind remoteKubeconfig and asks for a virtual node
+// advertising resources, named after the machine's cluster id (its name). It
+// blocks up to Timeout; a retry resumes an interrupted handshake.
 func (l *Liqoctl) Peer(ctx context.Context, remoteKubeconfig []byte, resources corev1.ResourceList) error {
 	return l.withRemote(ctx, remoteKubeconfig, PeerArgs(resources, l.Timeout)...)
 }
 
-// Unpeer is the graceful teardown, possible only while the machine still
-// answers. Follow it with Hub.Sweep whatever it returns.
-//
-// Deliberately NOT --delete-namespaces. That flag makes liqoctl delete the
-// tenant namespace and then WAIT for it, and the wait can never finish: the
-// namespace is held by finalizers Sweep has to strip. liqoctl would burn the
-// whole timeout, once per machine.
+// Unpeer is the graceful teardown, while the machine answers; always follow
+// it with Hub.Sweep. No --delete-namespaces: liqoctl would wait on finalizers
+// only Sweep can strip.
 func (l *Liqoctl) Unpeer(ctx context.Context, remoteKubeconfig []byte) error {
 	return l.withRemote(ctx, remoteKubeconfig, "unpeer", "--timeout", l.Timeout.String())
 }
@@ -105,8 +85,7 @@ func (l *Liqoctl) withRemote(ctx context.Context, remoteKubeconfig []byte, args 
 	if err != nil {
 		return err
 	}
-	// liqoctl wants a path, not bytes. Removed whatever happens: this file is
-	// cluster-admin on the machine.
+	// liqoctl wants a path. Always removed: it is cluster-admin on the machine.
 	defer os.Remove(file.Name())
 	if _, err := file.Write(remoteKubeconfig); err != nil {
 		file.Close()
@@ -127,8 +106,7 @@ func PeerArgs(resources corev1.ResourceList, timeout time.Duration) []string {
 		"--gw-server-service-type", "NodePort",
 		"--timeout", timeout.String(),
 	}
-	// Every dimension the scheduler might bind on has to be stated: one left
-	// out is one the hub will happily oversubscribe.
+	// State every dimension, or the hub will oversubscribe it.
 	if cpu, ok := resources[corev1.ResourceCPU]; ok {
 		args = append(args, "--cpu", strconv.FormatInt(max(cpu.MilliValue(), 1), 10)+"m")
 	}
@@ -138,8 +116,7 @@ func PeerArgs(resources corev1.ResourceList, timeout time.Duration) []string {
 	if pods, ok := resources[corev1.ResourcePods]; ok {
 		args = append(args, "--pods", strconv.FormatInt(pods.Value(), 10))
 	}
-	// Extended resources, the GPU among them. Sorted so the command line is
-	// the same every time it is logged.
+	// Extended resources (GPU), sorted for a stable command line.
 	var extended []string
 	for name, quantity := range resources {
 		switch name {
@@ -167,20 +144,17 @@ func (l *Liqoctl) run(ctx context.Context, remoteKubeconfig string, args ...stri
 		cmd = append(cmd, "--remote-kubeconfig", remoteKubeconfig, "--remote-namespace", l.Namespace)
 	}
 
-	// liqoctl has its own --timeout; this one is the backstop for a process
-	// that ignores it.
+	// Backstop for liqoctl's own --timeout.
 	ctx, cancel := context.WithTimeout(ctx, l.Timeout+2*time.Minute)
 	defer cancel()
 	proc := exec.CommandContext(ctx, l.Bin, cmd...)
 	var stdout, stderr bytes.Buffer
 	proc.Stdout, proc.Stderr = &stdout, &stderr
 	if err := proc.Run(); err != nil {
-		// The flags are included: a wrong one fails identically to a real
-		// peering error, and the message alone does not say which was tried.
+		// Include the flags: a wrong one looks like a peering error.
 		shown := strings.ReplaceAll(strings.Join(cmd, " "), remoteKubeconfig, "<remote-kubeconfig>")
 		lines := CleanOutput(stderr.String() + "\n" + stdout.String())
-		// The error is the LAST thing liqoctl prints, after pages of spinner
-		// redraws. Truncating the head would keep the banner and lose it.
+		// Keep the tail; liqoctl prints the error last.
 		tail := lines[max(len(lines)-40, 0):]
 		log.FromContext(ctx).Error(err, "liqoctl failed", "command", "liqoctl "+shown, "output", tail)
 		summary := "(no output)"
@@ -194,9 +168,7 @@ func (l *Liqoctl) run(ctx context.Context, remoteKubeconfig string, args ...stri
 
 var ansi = regexp.MustCompile(`\x1b\[[0-9;?]*[a-zA-Z]`)
 
-// CleanOutput strips spinner redraws so the real message survives. liqoctl
-// animates progress with ANSI escapes and carriage returns; left alone, one
-// logical line arrives as dozens of near-identical frames.
+// CleanOutput strips liqoctl's ANSI spinner redraws.
 func CleanOutput(text string) []string {
 	text = ansi.ReplaceAllString(text, "")
 	text = strings.NewReplacer("\r", "\n", "\x08", "").Replace(text)

@@ -9,21 +9,15 @@ const (
 	TypeVultr = "vultr"
 	TypeOVH   = "ovh"
 
-	// ConditionCredentialsValid is the one thing an account's Ready depends
-	// on: the provider accepted the credentials.
+	// ConditionCredentialsValid: the provider accepted the credentials.
 	ConditionCredentialsValid = "CredentialsValid"
 
-	// AccountFinalizer keeps an account until none of this cluster's
-	// machines is rented from it: without the account there is no way left
-	// to release them.
+	// AccountFinalizer keeps an account while machines are rented from it.
 	AccountFinalizer = Group + "/machines"
 )
 
-// ProviderAccountSpec is one account at one provider: everything about it
-// that is not a secret, and where the secret part is.
-//
-// Two ProviderAccounts must not point at the same real account (the same
-// Vultr API key, the same OVH project). The second one is refused.
+// ProviderAccountSpec is one account at one provider and where its secret
+// is. A second ProviderAccount for the same real account is refused.
 //
 // +kubebuilder:validation:XValidation:rule="(self.type == 'ovh') == has(self.ovh)",message="spec.ovh is required for type ovh, and only allowed there"
 // +kubebuilder:validation:XValidation:rule="self.type == oldSelf.type",message="type cannot be changed; create another account"
@@ -34,7 +28,7 @@ type ProviderAccountSpec struct {
 	// CredentialsSecret names a Secret in the controller's namespace.
 	// vultr: the key VULTR_API_KEY.
 	// ovh: OVH_APPLICATION_KEY, OVH_APPLICATION_SECRET, OVH_CONSUMER_KEY.
-	// It is read when used, so replacing a key needs no restart.
+	// Read on use; no restart needed.
 	// +kubebuilder:validation:MinLength=1
 	CredentialsSecret string `json:"credentialsSecret"`
 
@@ -44,8 +38,8 @@ type ProviderAccountSpec struct {
 
 // OVHAccount is which OVH Public Cloud project the credentials are used on.
 type OVHAccount struct {
-	// Endpoint is an OVH API name ("ovh-eu", "ovh-ca", "ovh-us") or a full
-	// API URL. It is which OVH API to talk to, not a region.
+	// Endpoint is an OVH API name ("ovh-eu", "ovh-ca", "ovh-us") or URL,
+	// not a region.
 	// +kubebuilder:default=ovh-eu
 	// +kubebuilder:validation:MinLength=1
 	// +optional
@@ -55,8 +49,8 @@ type OVHAccount struct {
 	// +kubebuilder:validation:MinLength=1
 	Project string `json:"project"`
 
-	// Subsidiary selects the price list ("FR", "DE", "CA", ...). Defaults to
-	// the endpoint's own.
+	// Subsidiary selects the price list ("FR", "DE"...); defaults to the
+	// endpoint's.
 	// +optional
 	Subsidiary string `json:"subsidiary,omitempty"`
 }

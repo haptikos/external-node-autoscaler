@@ -16,8 +16,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log"
 )
 
-// TenantNamespacePrefix + the machine's name is where everything one peering
-// runs ON THE HUB lives. Liqo derives it from the machine's cluster id.
+// TenantNamespacePrefix + machine name is the peering's namespace on the hub.
 const TenantNamespacePrefix = "liqo-tenant-"
 
 var (
@@ -28,11 +27,9 @@ var (
 	renew          = schema.GroupVersionKind{Group: "authentication.liqo.io", Version: "v1beta1", Kind: "Renew"}
 )
 
-// Hub is the hub's side of a peering: what is left there, and removing it
-// without the machine's help.
+// Hub inspects and removes the hub's side of a peering.
 type Hub struct {
-	// Reader reads straight from the API server. Nothing here is worth a
-	// cluster-wide watch, and a cached read of a Secret would start one.
+	// Reader is uncached; a cached Secret read would watch all of them.
 	Reader client.Reader
 	Writer client.Client
 }
@@ -45,8 +42,7 @@ func object(gvk schema.GroupVersionKind, namespace, name string) *unstructured.U
 	return u
 }
 
-// gone is every way a thing can already not be there, including Liqo's CRDs
-// not being installed at all.
+// gone covers not found and Liqo's CRDs not being installed.
 func gone(err error) bool {
 	return err == nil || apierrors.IsNotFound(err) || meta.IsNoMatchError(err)
 }
@@ -60,28 +56,13 @@ func (h *Hub) Peered(ctx context.Context, machine string) (bool, error) {
 	return err == nil, err
 }
 
-// Sweep removes everything a machine's peering left on the hub, without
-// talking to the machine. Every step tolerates the thing already being gone,
-// so it is safe to run when nothing is left and safe to run again.
+// Sweep removes a peering's leftovers on the hub without the machine, and is
+// idempotent. It runs after every unpeer, which leaves the tenant namespace.
 //
-// It runs after every unpeer, not only after a failed one. `liqoctl unpeer`
-// deliberately leaves the tenant namespace, and what stays in it is held by
-// finalizers that clear only by talking to the machine.
-//
-// Order matters, and completeness matters more than it looks. Liqo's
-// NamespaceOffloading controller refuses to configure ANY mapping when the
-// VirtualNode count and the NamespaceMap count disagree. One leftover from a
-// half-built peering therefore stops offloading for EVERY cluster, and the
-// symptom shows up on an unrelated healthy machine as pods stuck in
-// PodOffloadingBackOff. So the namespaced objects are deleted explicitly
-// rather than trusting the namespace deletion to cascade in time.
-//
-// The ResourceSlice and the NamespaceMap carry a crdreplicator.liqo.io
-// finalizer that Liqo clears by talking to the machine. Once the machine is
-// gone those deletes are accepted and then block forever: the namespace sits
-// Terminating, its NamespaceMap stays alive and counted, and the NEXT machine
-// to peer comes up healthy with offloading disabled. Everything that cannot
-// otherwise go has to be unstuck explicitly.
+// It must be complete: Liqo stops configuring offloading for every cluster
+// when VirtualNode and NamespaceMap counts disagree, so one leftover breaks
+// other machines (PodOffloadingBackOff). Objects whose crdreplicator
+// finalizer needs the dead machine are unstuck explicitly.
 func (h *Hub) Sweep(ctx context.Context, machine string) error {
 	namespace := TenantNamespacePrefix + machine
 	var errs []error
@@ -91,8 +72,7 @@ func (h *Hub) Sweep(ctx context.Context, machine string) error {
 		}
 	}
 
-	// ResourceSlice first: deleting it is what retracts the advertised
-	// capacity.
+	// ResourceSlice first: it retracts the advertised capacity.
 	note("deleting the resource slice", h.deleteAndUnstick(ctx, object(resourceSlice, namespace, machine)))
 
 	// Then the VirtualNode, which owns the Node object and the NamespaceMap.
@@ -100,18 +80,13 @@ func (h *Hub) Sweep(ctx context.Context, machine string) error {
 		return h.Writer.Delete(ctx, u)
 	}))
 
-	// The NamespaceMap explicitly, rather than as a cascade from its owning
-	// VirtualNode: ownership does not survive a finalizer that cannot run,
-	// and this is the object whose survival breaks offloading cluster-wide.
+	// Explicitly: a stuck cascade would leave it counted.
 	note("deleting namespace maps", h.each(ctx, namespaceMap, namespace, func(u *unstructured.Unstructured) error {
 		return h.deleteAndUnstick(ctx, u)
 	}))
 
-	// The Node is cluster-scoped and outlives its tenant namespace if the
-	// VirtualNode finalizer could not run. Liqo's virtual kubelet also
-	// re-creates it after Karpenter deletes it, for as long as the peering
-	// stands. Only ever a Liqo virtual node: a real node that happens to
-	// share the name is not ours to delete.
+	// The Node can outlive the namespace, and the virtual kubelet re-creates
+	// it while peered. Only ever a Liqo virtual node.
 	node := &corev1.Node{}
 	if err := h.Reader.Get(ctx, types.NamespacedName{Name: machine}, node); err == nil {
 		if node.Labels[VirtualNodeLabel] == VirtualNodeValue {
@@ -124,9 +99,7 @@ func (h *Hub) Sweep(ctx context.Context, machine string) error {
 	note("deleting the foreign cluster", h.Writer.Delete(ctx, object(foreignCluster, "", machine)))
 	note("deleting the tenant namespace", h.Writer.Delete(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: namespace}}))
 
-	// Whatever the namespace is still waiting on. The peering credentials
-	// are finalized by the crdreplicator too, and one held Secret keeps the
-	// namespace Terminating just as effectively as a held NamespaceMap.
+	// Whatever still holds the namespace, Secrets included.
 	secrets := &corev1.SecretList{}
 	if err := h.Reader.List(ctx, secrets, client.InNamespace(namespace)); err != nil {
 		note("listing tenant secrets", err)
@@ -137,9 +110,7 @@ func (h *Hub) Sweep(ctx context.Context, machine string) error {
 		}
 	}
 
-	// Seen live after a machine was deleted at the provider: the identity's
-	// Renew waits on a finalizer only the dead machine's replication could
-	// lift, and holds the namespace in Terminating.
+	// Renews wait on a finalizer only the dead machine could lift.
 	note("releasing identity renewals", h.each(ctx, renew, namespace, func(u *unstructured.Unstructured) error {
 		if len(u.GetFinalizers()) == 0 {
 			return nil
@@ -154,13 +125,8 @@ func (h *Hub) Sweep(ctx context.Context, machine string) error {
 	return nil
 }
 
-// Clean reports whether nothing of the machine's peering is left: neither
-// its ForeignCluster nor its tenant namespace.
-//
-// One Sweep is not always enough. Liqo reacts to it: seen live, it re-created
-// the ForeignCluster from what was still in the terminating namespace, and
-// put finalizers on objects after the sweep had passed them. So the caller
-// sweeps until this says true.
+// Clean reports whether the ForeignCluster and tenant namespace are gone.
+// Liqo can re-create things after a Sweep, so callers sweep until it is true.
 func (h *Hub) Clean(ctx context.Context, machine string) (bool, error) {
 	peered, err := h.Peered(ctx, machine)
 	if err != nil || peered {
@@ -188,16 +154,9 @@ func (h *Hub) each(ctx context.Context, gvk schema.GroupVersionKind, namespace s
 	return errors.Join(errs...)
 }
 
-// deleteAndUnstick deletes, then strips finalizers so the delete can finish.
-//
-// In that order, never the other: the object then carries a
-// deletionTimestamp, so dropping the finalizer completes the removal. The
-// other way round leaves a live, unprotected object if the delete that was
-// meant to follow fails.
-//
-// This removes a guard another controller placed, which is defensible only
-// because of who placed it: Liqo's crdreplicator can clear these only by
-// talking to the machine, and the machine is on its way out.
+// deleteAndUnstick deletes, then strips finalizers (in that order, so a failed
+// delete never leaves an unprotected live object). Only Liqo's, which need the
+// departing machine.
 func (h *Hub) deleteAndUnstick(ctx context.Context, obj client.Object) error {
 	if err := h.Writer.Delete(ctx, obj); !gone(err) {
 		return err

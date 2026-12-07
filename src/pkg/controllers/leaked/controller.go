@@ -1,6 +1,4 @@
-// Package leaked releases machines the provider is still billing for that
-// nothing in the cluster tracks. The decision is the provider's
-// (cloudprovider.ReapLeaked); this only runs it on a timer.
+// Package leaked runs cloudprovider.ReapLeaked on a timer.
 package leaked
 
 import (
@@ -13,8 +11,6 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/manager"
 )
 
-// Often enough that a leaked machine costs minutes, not hours; rare enough
-// that listing the account is not a load on the provider's API.
 const interval = 5 * time.Minute
 
 type Reaper interface {

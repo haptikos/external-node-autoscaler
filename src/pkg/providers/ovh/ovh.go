@@ -1,9 +1,5 @@
-// Package ovh rents machines from one OVH Public Cloud project.
-//
-// OpenStack underneath, with a REST API of OVH's own on top; everything here
-// hangs off /cloud/project/<id>. A port of the Python operator's provider,
-// which is the one the pilot ran on: the comments marked "bitten" are things
-// that provider learned the hard way.
+// Package ovh rents machines from one OVH Public Cloud project, through
+// OVH's REST API under /cloud/project/<id>.
 package ovh
 
 import (
@@ -31,13 +27,12 @@ const (
 	flavorTTL  = 30 * time.Minute
 )
 
-// Substrings that make an OVH error mean "not right now". Matched on prose
-// because quota comes back as a bare error with no code of its own. (bitten)
+// Substrings that make an OVH error mean "not right now". Matched on prose:
+// quota errors carry no code.
 var capacityHints = []string{"quota", "not enough resources", "no capacity", "out of stock", "no valid host"}
 
-// gpuPerFlavor is the fallback when the price catalog does not say: the
-// flavor API reports vcpus and ram but NOT the GPU count. Names encode it,
-// <card>-<ram>, the count scaling with the size. (bitten)
+// gpuPerFlavor is the fallback when the price catalog has no GPU count (the
+// flavor API never reports one). Names are <card>-<ram>.
 var gpuPerFlavor = map[string]int{
 	"a10-45": 1, "a10-90": 2, "a10-180": 4,
 	"a100-180": 1, "a100-360": 2, "a100-720": 4,
@@ -61,8 +56,7 @@ type Config struct {
 	ConsumerKey       string
 	// Project is the 32 character hex id of the Public Cloud project.
 	Project string
-	// ClusterName separates this cluster's machines from everything else in
-	// the project.
+	// ClusterName marks this cluster's machines in a shared project.
 	ClusterName string
 	// Subsidiary selects the price list. Empty derives it from Endpoint.
 	Subsidiary string
@@ -135,9 +129,7 @@ type Provider struct {
 	endpoint   string
 	project    string
 	subsidiary string
-	// prefix marks the instances this cluster's controller created. The
-	// instance API has no tags, so the mark is in the name. A project can be
-	// shared, and every cleanup path acts on what List returns.
+	// prefix marks this cluster's instances by name (the API has no tags).
 	prefix string
 
 	mu          sync.Mutex
@@ -163,7 +155,7 @@ func New(cfg Config) (*Provider, error) {
 	if len(missing) > 0 {
 		return nil, fmt.Errorf("missing %s", strings.Join(missing, ", "))
 	}
-	// "a" and "a--b" would otherwise each see the other's machines as theirs.
+	// Or "a" and "a--b" would see each other's machines.
 	if strings.Contains(cfg.ClusterName, "--") {
 		return nil, fmt.Errorf("cluster name %q must not contain \"--\": it separates the cluster from the machine in OVH instance names", cfg.ClusterName)
 	}
@@ -275,8 +267,7 @@ func (p *Provider) priceList(ctx context.Context) (map[string]listed, error) {
 	return prices, nil
 }
 
-// imageID resolves the image by name in one region: the same name is a
-// different id in each.
+// imageID resolves the image by name; ids differ per region.
 func (p *Provider) imageID(ctx context.Context, region, name string) (string, error) {
 	key := region + "/" + name
 	p.mu.Lock()
@@ -300,8 +291,8 @@ func (p *Provider) imageID(ctx context.Context, region, name string) (string, er
 	return "", fmt.Errorf("image %q matches no Linux image in %s", name, region)
 }
 
-// Validate resolves the image, which also proves the credentials, the
-// project and the region in one authenticated call.
+// Validate resolves the image, which also checks credentials, project and
+// region.
 func (p *Provider) Validate(ctx context.Context, place providers.Place) error {
 	if _, err := p.imageID(ctx, place.Region, place.Image); err != nil {
 		return err
@@ -327,13 +318,10 @@ func (p *Provider) Flavors(ctx context.Context, region string, gpu bool) ([]prov
 	}
 	out := make([]providers.Flavor, 0, len(byName))
 	for name, f := range byName {
-		// OVH's `available` flag is not read. A flavor it marks unavailable
-		// is listed and asked for like any other: the answer to the request
-		// is the truth, and the flag is only re-read with this catalog.
+		// OVH's `available` flag is stale; only a create attempt tells.
 		price, ok := prices[name]
 		if !ok {
-			// No price means no way to rank it, and a price of zero would
-			// win every comparison.
+			// Unpriced flavors cannot be ranked (zero would always win).
 			continue
 		}
 		gpus := price.gpus
@@ -349,9 +337,8 @@ func (p *Provider) Flavors(ctx context.Context, region string, gpu bool) ([]prov
 	return out, nil
 }
 
-// memoryBytes prefers the catalog, which is in GB. The flavor API's `ram` has
-// been seen in GB (d2-4 reports 4) where its documentation says MB; reading
-// it wrong made every machine look smaller than the reserve. (bitten)
+// memoryBytes prefers the catalog (GB). The flavor API's `ram` is documented
+// as MB but has been seen in GB (d2-4 reports 4).
 func memoryBytes(f flavor, price listed) int64 {
 	switch {
 	case price.memoryGB > 0:
@@ -380,8 +367,7 @@ func (p *Provider) Create(ctx context.Context, in providers.CreateInput) (*provi
 		"flavorId": f.ID,
 		"imageId":  image,
 		"region":   in.Region,
-		// Not the machine's identity: k3s and Liqo are named explicitly in
-		// the cloud-config, so the prefix costs nothing but the hostname.
+		// Only the hostname; k3s and Liqo get their names from cloud-config.
 		"name": p.prefix + name,
 		// Raw, where Vultr wants base64.
 		"userData":       in.UserData,
@@ -421,10 +407,8 @@ func refusal(err error) error {
 
 func (p *Provider) machine(i *instance) *providers.Machine {
 	m := &providers.Machine{ID: i.ID, Name: strings.TrimPrefix(i.Name, p.prefix), Region: i.Region, IP: publicIPv4(i)}
-	// OVH accepts a create it cannot place and reports the failure here,
-	// seconds later, with no reason attached; "no host with room for this
-	// flavor" is the usual one. The instance never gets an address and
-	// never leaves this state. (bitten)
+	// OVH accepts a create it cannot place and reports it here, without a
+	// reason (usually no host with room). The instance stays in this state.
 	if strings.EqualFold(i.Status, "ERROR") {
 		m.Failed = "OVH reports the instance in status ERROR: it could not be built (usually no capacity for the flavor in the region; OpenStack Horizon shows the fault)"
 	}
@@ -435,19 +419,16 @@ func (p *Provider) machine(i *instance) *providers.Machine {
 		m.Flavor = p.flavorNames[i.FlavorID]
 		p.mu.Unlock()
 	}
-	// RFC 3339 in UTC. A local-time parse is off by the pod's offset and
-	// moves every age-based deadline with it. (bitten)
+	// UTC; a local-time parse would shift every age-based deadline.
 	if created, err := time.Parse(time.RFC3339, i.Created); err == nil {
 		m.Created = created
 	}
 	return m
 }
 
-// publicIPv4 is the address the hub will dial. Filtering on both type and
-// version matters: picking blindly can yield a vRack or IPv6 address, either
-// of which times out rather than fails. It mirrors is_routable() in
-// provision.sh, because the machine puts its own choice in its serving
-// certificate. (bitten)
+// publicIPv4 is the address the hub dials: public and IPv4, since a vRack or
+// IPv6 address times out. Must match is_routable() in provision.sh, which puts
+// it in the serving certificate.
 func publicIPv4(i *instance) string {
 	for _, address := range i.IPAddresses {
 		if address.Version != 4 || address.Type != "public" {
@@ -478,8 +459,7 @@ func (p *Provider) Get(ctx context.Context, id string) (*providers.Machine, erro
 	return p.machine(&i), nil
 }
 
-// List asks without a region, which is every region of the project: a
-// machine rented somewhere a NodeClass no longer names must still be seen.
+// List covers every region, including ones no NodeClass names any more.
 func (p *Provider) List(ctx context.Context) ([]*providers.Machine, error) {
 	var all []instance
 	if err := p.client.GetWithContext(ctx, p.path("/instance"), &all); err != nil {

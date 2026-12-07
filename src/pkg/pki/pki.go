@@ -1,13 +1,6 @@
-// Package pki mints one machine's certificate authorities before the machine
-// exists.
-//
-// This is why a rented machine never calls the hub: with the machine's k3s CAs
-// generated here, the controller can sign an admin client certificate for a
-// cluster that has not booted yet. The model is cluster-api-k3s's.
-//
-// Per machine, never shared: a fleet-wide CA would mean a certificate minted
-// for one box authenticates to every box. The controller keeps only the leaf
-// credential; the CA private keys end up solely on the machine.
+// Package pki mints a machine's k3s CAs before it exists, so the controller
+// holds an admin certificate without the machine ever calling the hub (as in
+// cluster-api-k3s). CAs are per machine; only the leaf credential is kept.
 package pki
 
 import (
@@ -30,27 +23,23 @@ import (
 // K3sTLSDir is where k3s looks for its certificate authorities.
 const K3sTLSDir = "/var/lib/rancher/k3s/server/tls"
 
-// File is one piece of CA material and where it goes on the machine. Mode is
-// the cloud-init `permissions` string.
+// File is CA material and its path on the machine; Mode is cloud-init's
+// `permissions`.
 type File struct {
 	Path string
 	Mode string
 }
 
-// Files is THE COMPLETE SET, AND IT HAS TO BE COMPLETE. k3s skips its own CA
-// generation the moment it finds custom material at first server start and
-// does NOT fill in what is missing, so ten of these eleven yields a server
-// that starts and then fails somewhere unrelated. Add, never subtract.
+// Files must be complete: k3s generates nothing once it finds custom CA
+// material, and a missing file fails somewhere unrelated.
 var Files = []File{
-	// Signs the apiserver's serving cert, which k3s still mints at boot from
-	// --tls-san: generating certificates never needs the machine's address.
+	// k3s mints the serving cert from this at boot, so no address is needed.
 	{K3sTLSDir + "/server-ca.crt", "0640"},
 	{K3sTLSDir + "/server-ca.key", "0600"},
 	// --client-ca-file; the controller's admin cert is signed by this one.
 	{K3sTLSDir + "/client-ca.crt", "0640"},
 	{K3sTLSDir + "/client-ca.key", "0600"},
-	// Aggregation layer. Wrong here and k3s starts Ready with only
-	// APIServices and metrics broken.
+	// Aggregation layer; wrong, only APIServices and metrics break.
 	{K3sTLSDir + "/request-header-ca.crt", "0640"},
 	{K3sTLSDir + "/request-header-ca.key", "0600"},
 	{K3sTLSDir + "/etcd/peer-ca.crt", "0640"},
@@ -62,19 +51,14 @@ var Files = []File{
 }
 
 const (
-	// Machines live hours, so rotation logic would be pure liability.
+	// Machines live hours; no rotation.
 	validity = 3650 * 24 * time.Hour
-	// A VM behind real time until NTP settles rejects a not-yet-valid CA at
-	// k3s startup, and the error reads as a TLS fault rather than a clock one.
+	// Backdated for VM clocks that lag until NTP settles.
 	backdate = 5 * time.Minute
 )
 
-// Credentials is what the controller keeps for one machine: a leaf cert, its
-// key, and the CA to verify the machine with. No CA private key, by
-// construction. All PEM.
-//
-// Not a kubeconfig: the machine's address is unknown when these are
-// generated, so one is derived from these plus the address when needed.
+// Credentials is what the controller keeps (PEM, no CA key). A kubeconfig is
+// derived once the machine's address is known.
 type Credentials struct {
 	ClientCert []byte
 	ClientKey  []byte
@@ -87,9 +71,8 @@ type authority struct {
 	pem  []byte
 }
 
-// Generate returns the machine's CA material, keyed by path on the machine
-// with single-line base64 values (exactly Files), and the credentials the
-// controller keeps.
+// Generate returns the machine's CA material by path, base64 (exactly Files),
+// and the controller's credentials.
 func Generate() (map[string]string, *Credentials, error) {
 	stamp := time.Now().Unix()
 	cas := map[string]*authority{}
@@ -116,8 +99,7 @@ func Generate() (map[string]string, *Credentials, error) {
 		raw[file+".crt"] = ca.pem
 		raw[file+".key"] = keyPEM
 	}
-	// Signs service-account tokens rather than certificates. RSA-2048 because
-	// that is what k3s generates for itself.
+	// Service-account token key; RSA-2048 like k3s's own.
 	serviceKey, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
 		return nil, nil, fmt.Errorf("generating service account key, %w", err)
@@ -126,8 +108,7 @@ func Generate() (map[string]string, *Credentials, error) {
 		return nil, nil, err
 	}
 
-	// Driven by Files rather than by what was generated above: a file
-	// declared there and missing here must fail now, not on the machine.
+	// Driven by Files, so a missing one fails here, not on the machine.
 	files := map[string]string{}
 	for _, f := range Files {
 		rel := f.Path[len(K3sTLSDir)+1:]
@@ -184,12 +165,9 @@ func selfSignedCA(commonName string) (*authority, error) {
 	return &authority{key: key, cert: cert, pem: pemCert(der)}, nil
 }
 
-// adminCert is the controller's credential on the machine.
-//
-// SIGNED BY client-ca, NOT server-ca: k3s passes client-ca.crt as the
-// apiserver's --client-ca-file, and the wrong authority gives a bare 401 with
-// no hint, minutes into a peering. O=system:masters grants cluster-admin
-// through the built-in binding, so there is no RBAC to create on the machine.
+// adminCert is the controller's credential on the machine, signed by
+// client-ca (not server-ca, which gives a bare 401). O=system:masters grants
+// cluster-admin.
 func adminCert(ca *authority) (certPEM, keyPEM []byte, err error) {
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
@@ -235,9 +213,7 @@ func pemKey(key crypto.PrivateKey) ([]byte, error) {
 	return pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der}), nil
 }
 
-// Kubeconfig for this machine at ip. The CA embedded is the SERVER CA: it is
-// what the machine's serving certificate chains to. The client CA would make
-// every connection fail verification.
+// Kubeconfig for the machine at ip, trusting the server CA.
 func (c *Credentials) Kubeconfig(ip string) ([]byte, error) {
 	b64 := base64.StdEncoding.EncodeToString
 	return json.Marshal(map[string]any{

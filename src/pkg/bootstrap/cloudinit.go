@@ -1,16 +1,6 @@
-// Package bootstrap builds the cloud-init user data a rented machine boots
-// with. Shared by every provider that rents a raw VM.
-//
-// ASSEMBLED, NOT CONCATENATED. The document is built as values and serialised
-// by a YAML library, which is the whole design. YAML written by string
-// substitution fails in ways a YAML check cannot catch: a `: ` inside a runcmd
-// entry becomes a mapping and cloud-init refuses the whole module; a
-// multi-line value at the wrong indentation truncates everything after it; an
-// empty ssh key list renders as null and invalidates the document.
-//
-// The machine-specific inputs go into one env file that provision.sh sources,
-// so the script itself is identical on every machine and can be linted,
-// diffed and run by hand.
+// Package bootstrap builds a machine's cloud-init user data. The document is
+// serialised by a YAML library, never templated as text. Machine-specific
+// values go into an env file, so provision.sh is identical everywhere.
 package bootstrap
 
 import (
@@ -26,8 +16,7 @@ import (
 	"github.com/haptikos/external-node-autoscaler/src/pkg/pki"
 )
 
-// Script is what every machine runs, byte for byte. A real script with no
-// placeholders in it: `bash -n` and shellcheck read it directly.
+// Script is what every machine runs, byte for byte.
 //
 //go:embed provision.sh
 var Script string
@@ -39,30 +28,24 @@ const (
 
 // Machine is everything one machine needs to stand itself up.
 type Machine struct {
-	// Name is the machine's identity everywhere: k3s node name, Liqo cluster
-	// id, tenant namespace suffix, virtual node name.
+	// Name is the k3s node name, Liqo cluster id and virtual node name.
 	Name string
 	// PKI maps path on the machine to single-line base64, exactly pki.Files.
 	PKI         map[string]string
 	LiqoVersion string
-	// HubEgressIPs are the only sources the machine's firewall admits to the
-	// k3s API and the WireGuard ports. Empty admits any source.
+	// HubEgressIPs, if set, are the only sources admitted to k3s and WireGuard.
 	HubEgressIPs []string
-	// SSHPublicKeys open SSH on the machine's firewall; with none it stays
-	// closed. SSHAllowedFrom narrows who may connect; empty is anyone.
+	// SSH is open only with keys; SSHAllowedFrom narrows it (empty: anyone).
 	SSHPublicKeys  []string
 	SSHAllowedFrom []string
-	// GPU installs the NVIDIA stack and holds the node back until a GPU is
-	// allocatable.
+	// GPU installs the NVIDIA stack and waits for an allocatable GPU.
 	GPU bool
-	// Provider and Pool only become labels on the machine's own k3s node,
-	// which the hub never schedules against. Nothing selects on them.
+	// Provider and Pool are informational labels on the machine's own node.
 	Provider string
 	Pool     string
 }
 
-// block is a string the YAML encoder must emit as a literal block, so a
-// script or a config file stays readable in `cloud-init query userdata`.
+// block is emitted as a YAML literal block, for readability.
 type block string
 
 func (b block) MarshalYAML() (any, error) {
@@ -81,24 +64,19 @@ type cloudConfig struct {
 	PackageUpdate bool        `yaml:"package_update"`
 	WriteFiles    []writeFile `yaml:"write_files"`
 	RunCmd        []string    `yaml:"runcmd"`
-	// omitempty is load-bearing: `ssh_authorized_keys:` with nothing under it
-	// parses as null and cloud-init rejects the whole document.
+	// omitempty matters: an empty list parses as null and is rejected.
 	SSHAuthorizedKeys []string `yaml:"ssh_authorized_keys,omitempty"`
 }
 
 // CloudConfig returns the complete #cloud-config document for one machine.
 func CloudConfig(m Machine) (string, error) {
-	// write_files runs before runcmd, which is what satisfies k3s's "CAs in
-	// place before first server start" requirement structurally rather than
-	// by ordering care inside a script.
+	// write_files runs before runcmd, so the CAs exist before k3s starts.
 	var files []writeFile
 	for _, f := range pki.Files {
 		content, ok := m.PKI[f.Path]
 		if !ok {
 			return "", fmt.Errorf("pki is missing %s; k3s does not fill in a partial CA set", f.Path)
 		}
-		// b64 because the values already are, and because a certificate is
-		// not something to read in a user-data dump.
 		files = append(files, writeFile{Path: f.Path, Encoding: "b64", Content: content, Owner: "root:root", Permissions: f.Mode})
 	}
 
@@ -112,8 +90,6 @@ func CloudConfig(m Machine) (string, error) {
 			keys = append(keys, key)
 		}
 	}
-	// What the firewall does about SSH: nothing allowed without a key to log
-	// in with, the listed sources when there are some, otherwise anyone.
 	sshFrom := ""
 	if len(keys) > 0 {
 		sshFrom = "any"
@@ -142,8 +118,7 @@ func CloudConfig(m Machine) (string, error) {
 	return "#cloud-config\n" + string(body), nil
 }
 
-// k3sConfig is /etc/rancher/k3s/config.yaml, itself serialised rather than
-// written out.
+// k3sConfig is /etc/rancher/k3s/config.yaml.
 func k3sConfig(m Machine) (string, error) {
 	labels := []string{
 		"external-node-autoscaler/managed=true",
@@ -160,8 +135,7 @@ func k3sConfig(m Machine) (string, error) {
 	}{
 		NodeName:  m.Name,
 		NodeLabel: labels,
-		// Nothing here serves ingress. Traffic arrives through the Liqo
-		// tunnel, never from this box's own network.
+		// Traffic arrives through the Liqo tunnel.
 		Disable: []string{"traefik", "servicelb"},
 	})
 	if err != nil {
@@ -170,8 +144,7 @@ func k3sConfig(m Machine) (string, error) {
 	return string(out), nil
 }
 
-// envFile renders `KEY=value` lines for provision.sh to source. Quoted: an
-// env file is executed by the shell that reads it.
+// envFile renders shell-quoted `KEY=value` lines for provision.sh.
 func envFile(values map[string]string) string {
 	keys := make([]string, 0, len(values))
 	for k := range values {
@@ -187,8 +160,7 @@ func envFile(values map[string]string) string {
 
 var shellSafe = regexp.MustCompile(`^[A-Za-z0-9@%+=:,./_-]+$`)
 
-// shellQuote is Python's shlex.quote: bare when nothing needs quoting,
-// otherwise single quotes with embedded single quotes closed and reopened.
+// shellQuote works like Python's shlex.quote.
 func shellQuote(s string) string {
 	if s == "" {
 		return "''"

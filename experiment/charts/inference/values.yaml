@@ -42,11 +42,13 @@ vllm:
 
   model: mistralai/Mistral-7B-Instruct-v0.3
   extraArgs:
-    # Sized for the smallest GPU tested, a 16 GB A16: the model's weights are
-    # about 14.5 GB, so the context is short and nearly all of the card is
-    # handed to vLLM.
+    # The pool rents a 16 GB A16 or a 24 GB A10, and the weights alone are
+    # 13.5 GiB. A fixed KV cache, not a share of the card: 0.97 of the card,
+    # sized for the A16, gave the A10's KV cache 7.5 GiB and left warmup
+    # (sampler, CUDA graphs) 25 MiB -- OOM. 512 MiB is ~4k tokens at 128 KiB a
+    # token, two full 2048-token requests, and fits both cards.
     - --max-model-len=2048
-    - --gpu-memory-utilization=0.97
+    - --kv-cache-memory-bytes=536870912
 
   port: 8000
 

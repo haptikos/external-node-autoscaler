@@ -12,30 +12,20 @@ import (
 )
 
 const (
-	// THE READINESS SIGNAL, stamped on the machine's own Node as the last
-	// line of provision.sh. One label rather than a list of remote checks,
-	// because only the script knows what "finished" means: k3s serving, GPU
-	// allocatable, device plugin patched, Liqo installed, firewall up.
+	// Set on the machine's Node by provision.sh's last step.
 	BootstrapLabel = "external-node-autoscaler/bootstrap"
 	BootstrapDone  = "complete"
 
-	// A machine mid-boot has its firewall set to DROP, so an unanswered
-	// probe spends this whole budget.
+	// A booting machine drops packets, so probes time out.
 	probeTimeout = 5 * time.Second
 )
 
 // Probe asks a machine's own k3s whether it finished booting.
 type Probe struct{}
 
-// Ready is THE GATE IN FRONT OF Peer. Two checks, one call: the machine's
-// Node is Ready, and it carries the bootstrap label.
-//
-// The label is not belt and braces. Peering a GPU machine before the device
-// plugin lands gives a virtual node that advertises a GPU nothing can use
-// yet, and pods sent there wait on the machine instead of on the hub.
-//
-// Anything wrong means "not ready", with the reason, never an error: a
-// machine that does not answer is the normal state for its first minutes.
+// Ready gates Peer: the machine's Node is Ready and has the bootstrap label
+// (without it a GPU could be advertised before its device plugin). Failures
+// return the reason, never an error.
 func (Probe) Ready(ctx context.Context, kubeconfig []byte) (bool, string) {
 	nodes, err := listNodes(ctx, kubeconfig)
 	if err != nil {
@@ -44,9 +34,8 @@ func (Probe) Ready(ctx context.Context, kubeconfig []byte) (bool, string) {
 	return NodesReady(nodes)
 }
 
-// Reachable is whether the machine's k3s answers at all. It decides between
-// a graceful unpeer and a hub-only cleanup: `liqoctl unpeer` against a dead
-// machine spends its whole timeout finding that out.
+// Reachable is whether the machine's k3s answers, to pick a graceful unpeer
+// over a hub-only cleanup.
 func (Probe) Reachable(ctx context.Context, kubeconfig []byte) bool {
 	_, err := listNodes(ctx, kubeconfig)
 	return err == nil

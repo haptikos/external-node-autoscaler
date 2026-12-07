@@ -16,15 +16,13 @@ import (
 	"github.com/haptikos/external-node-autoscaler/src/pkg/providers"
 )
 
-// Peering is the hub's connection to a machine, as far as taking it apart
-// needs to know.
+// Peering is the hub side of a machine's Liqo peering, for teardown.
 type Peering interface {
 	// Peered is whether the hub holds anything for the machine.
 	Peered(ctx context.Context, machine string) (bool, error)
 	// Reachable is whether the machine's k3s answers.
 	Reachable(ctx context.Context, kubeconfig []byte) bool
-	// Unpeer is the graceful teardown. It needs the machine and can take
-	// minutes.
+	// Unpeer is the graceful teardown; needs the machine, can take minutes.
 	Unpeer(ctx context.Context, kubeconfig []byte) error
 	// Sweep removes what is left on the hub without the machine's help.
 	Sweep(ctx context.Context, machine string) error
@@ -32,9 +30,8 @@ type Peering interface {
 	Clean(ctx context.Context, machine string) (bool, error)
 }
 
-// leakGrace is how old a machine with no NodeClaim must be before it is
-// treated as leaked. Far longer than the moment between renting a machine and
-// Karpenter recording it, which is the one innocent way to be in that state.
+// leakGrace is how old a machine with no NodeClaim must be to count as
+// leaked; well above the gap between renting and Karpenter recording it.
 const leakGrace = 10 * time.Minute
 
 // unpeering is one graceful unpeer in flight.
@@ -43,33 +40,22 @@ type unpeering struct {
 	err  error
 }
 
-// Delete takes a machine apart: unpeer, clean the hub, release the machine.
-//
-// Karpenter calls it only AFTER it has drained and removed the Node, and then
-// every few seconds until it returns NodeClaimNotFound. So it never blocks:
-// the unpeer, which can take minutes, runs in the background and each call
-// just checks on it. It reports "gone" only once the provider itself says the
-// machine no longer exists.
-//
-// The order is fixed by who needs whom. Unpeer needs the machine alive. The
-// hub cleanup after it strips finalizers that would otherwise wait forever
-// for a machine that is about to stop existing. Only then is the machine
-// released.
+// Delete unpeers, cleans the hub, then releases the machine, in that order:
+// unpeer needs the machine alive, and the hub cleanup strips finalizers that
+// would wait on it forever. Karpenter calls it repeatedly until it returns
+// NodeClaimNotFound, so the slow unpeer runs in the background.
 func (c *CloudProvider) Delete(ctx context.Context, nodeClaim *v1.NodeClaim) error {
 	name := nodeClaim.Name
 	logger := log.FromContext(ctx)
 
 	_, renter, inst, err := c.machine(ctx, nodeClaim.Status.ProviderID)
 	if cloudprovider.IsNodeClaimNotFoundError(err) {
-		// Gone, by this path or any other. The hub may still hold its
-		// peering, and this is the last call Karpenter will make for it.
+		// Last call for this NodeClaim: make sure the hub is clean.
 		if c.peering != nil {
 			if sweepErr := c.peering.Sweep(ctx, name); sweepErr != nil {
 				return sweepErr
 			}
-			// The machine is gone, so nothing bills while this repeats.
-			// Reporting "gone" now would drop the NodeClaim, and with it
-			// the last thing that would ever sweep again.
+			// Keep the NodeClaim until the sweep is done; nothing bills now.
 			clean, cleanErr := c.peering.Clean(ctx, name)
 			if cleanErr != nil {
 				return cleanErr
@@ -99,12 +85,10 @@ func (c *CloudProvider) Delete(ctx context.Context, nodeClaim *v1.NodeClaim) err
 		case !state.finished():
 			return nil
 		case state.err != nil:
-			// Not fatal: the sweep below does the hub's half without the
-			// machine, which is all that can be done.
+			// The sweep below cleans the hub without the machine.
 			logger.Info("graceful unpeer failed; cleaning the hub directly", "error", state.err.Error())
 		}
-		// ALWAYS, and now, while the machine may still answer: the next
-		// statement releases it.
+		// Always, before the machine is released.
 		if err := c.peering.Sweep(ctx, name); err != nil {
 			return err
 		}
@@ -117,10 +101,9 @@ func (c *CloudProvider) Delete(ctx context.Context, nodeClaim *v1.NodeClaim) err
 	return nil
 }
 
-// gracefulUnpeerPossible returns the machine's kubeconfig when `liqoctl
-// unpeer` has something to undo and a machine to talk to, and otherwise why
-// not. Credentials exist for machines that never came up, and unpeering one
-// of those burns the whole timeout discovering there was nothing to undo.
+// gracefulUnpeerPossible returns the machine's kubeconfig if it was peered and
+// answers, otherwise why not (unpeering a machine that never came up only
+// burns the timeout).
 func (c *CloudProvider) gracefulUnpeerPossible(ctx context.Context, name string, inst *providers.Machine) ([]byte, string) {
 	peered, err := c.peering.Peered(ctx, name)
 	if err != nil {
@@ -174,15 +157,13 @@ func (c *CloudProvider) forgetFailed(id string) {
 	delete(c.failed, id)
 }
 
-// startUnpeering runs the unpeer in the background. Its state is in memory
-// only: after a restart the next Delete starts it again, and an unpeer of
-// something already unpeered has nothing to do.
+// startUnpeering runs the unpeer in the background. State is in memory only;
+// after a restart the next Delete simply starts it again.
 func (c *CloudProvider) startUnpeering(ctx context.Context, name string, kubeconfig []byte) {
 	state := &unpeering{done: make(chan struct{})}
 	c.mu.Lock()
 	c.unpeerings[name] = state
 	c.mu.Unlock()
-	// The caller's context ends when this Delete call returns.
 	background := context.WithoutCancel(ctx)
 	go func() {
 		defer close(state.done)
@@ -190,15 +171,10 @@ func (c *CloudProvider) startUnpeering(ctx context.Context, name string, kubecon
 	}()
 }
 
-// ReapLeaked releases machines the provider still has that no NodeClaim
-// accounts for. Karpenter has nothing for this: it removes NodeClaims whose
-// machine vanished, never the reverse, and a machine nobody tracks bills
-// until someone notices.
-//
-// Three things keep it from deleting a machine that is wanted. Only machines
-// carrying this cluster's tag are ever listed. A machine is matched to a
-// NodeClaim by provider id OR by name, because Karpenter records the id a
-// moment after the machine is rented. And it must be older than leakGrace.
+// ReapLeaked releases this cluster's machines that no NodeClaim accounts for
+// (Karpenter only handles the reverse). A machine is matched by provider id
+// or by name, since the id is recorded after renting, and must be older than
+// leakGrace.
 func (c *CloudProvider) ReapLeaked(ctx context.Context) error {
 	names, err := c.accounts.Names(ctx)
 	if err != nil {
@@ -208,12 +184,10 @@ func (c *CloudProvider) ReapLeaked(ctx context.Context) error {
 	for _, account := range names {
 		r, err := c.accounts.Get(ctx, account)
 		if err != nil {
-			// Its own status says why, and there is nothing to do here
-			// until it is fixed. Failing would only retry in a tight loop.
+			// Its status says why; failing here would only hot-loop.
 			log.FromContext(ctx).V(1).Info("account cannot be used; not checking it for leaked machines", "account", account, "reason", err.Error())
 			continue
 		}
-		// One account failing must not stop the others being checked.
 		if err := c.reapLeaked(ctx, account, r); err != nil {
 			errs = append(errs, fmt.Errorf("account %s: %w", account, err))
 		}
@@ -222,8 +196,7 @@ func (c *CloudProvider) ReapLeaked(ctx context.Context) error {
 }
 
 func (c *CloudProvider) reapLeaked(ctx context.Context, account string, r providers.Provider) error {
-	// The provider first. If it cannot be listed there is nothing to do,
-	// and nothing is concluded from what was not seen.
+	// Conclude nothing if the provider cannot be listed.
 	machines, err := r.List(ctx)
 	if err != nil {
 		return err

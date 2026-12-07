@@ -7,19 +7,14 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
-// ConditionValidated is the one thing Ready depends on today: the spec can be
-// rented from. Checks that need a provider's API (does the region exist, does
-// the image resolve) join it as their providers land.
+// ConditionValidated means the spec can be rented from; Ready depends on it.
 const ConditionValidated = "Validated"
 
 // ExternalNodeClassSpec says where a pool's machines are rented and what they
-// boot with. A NodePool references exactly one NodeClass, so the rentFrom
-// list is what lets a single pool choose between providers, accounts and
-// regions on price and stock.
+// boot with.
 type ExternalNodeClassSpec struct {
-	// RentFrom is every place this pool may rent a machine. Karpenter takes
-	// the cheapest machine type that fits across all of them, and moves on
-	// to the next when one has no stock.
+	// RentFrom is every place this pool may rent from. The cheapest fitting
+	// machine type across all of them wins; out of stock moves to the next.
 	// +kubebuilder:validation:MinItems=1
 	// +kubebuilder:validation:MaxItems=20
 	// +listType=map
@@ -27,29 +22,24 @@ type ExternalNodeClassSpec struct {
 	// +listMapKey=region
 	RentFrom []RentFrom `json:"rentFrom"`
 
-	// GPU installs the NVIDIA driver, container toolkit and device plugin on
-	// the machine, and holds the node back until a GPU is allocatable. Leave
-	// false for CPU pools: it is most of the boot time.
+	// GPU installs the NVIDIA driver, container toolkit and device plugin,
+	// and waits until a GPU is allocatable. Most of the boot time.
 	// +optional
 	GPU bool `json:"gpu,omitempty"`
 
-	// Reserved is what every machine keeps for itself (k3s and Liqo's control
-	// plane) and does not offer to pods. Defaults to 700m CPU and 1536Mi.
-	// Changing it affects machines rented afterwards; running ones keep what
-	// they were rented with.
+	// Reserved is kept for k3s and Liqo, not offered to pods. Defaults to
+	// 700m CPU and 1536Mi. Applies to machines rented afterwards.
 	// +optional
 	Reserved *Reserved `json:"reserved,omitempty"`
 
-	// SSHPublicKeys are authorized for the default user on every machine.
-	// For debugging a box that will not join; nothing depends on them.
-	// Without any, the machine's firewall keeps SSH closed.
+	// SSHPublicKeys are authorized for the default user, for debugging.
+	// Without any, SSH stays closed.
 	// +kubebuilder:validation:MaxItems=20
 	// +optional
 	SSHPublicKeys []string `json:"sshPublicKeys,omitempty"`
 
-	// SSHAllowedFrom is the addresses or CIDRs the machine's firewall admits
-	// to SSH, when sshPublicKeys is set. Empty admits any source. Without
-	// keys SSH is closed and this is ignored.
+	// SSHAllowedFrom is the addresses or CIDRs admitted to SSH when
+	// sshPublicKeys is set. Empty admits any source.
 	// +kubebuilder:validation:MaxItems=20
 	// +kubebuilder:validation:items:Pattern=`^([0-9]{1,3}\.){3}[0-9]{1,3}(/([0-9]|[12][0-9]|3[0-2]))?$`
 	// +optional
@@ -64,11 +54,8 @@ type Reserved struct {
 	Memory *resource.Quantity `json:"memory,omitempty"`
 }
 
-// Same numbers as systemReserve in the Python operator's chart values.
-// Advertising the whole machine starves k3s and the node goes NotReady under
-// load, which reads as a dead machine rather than an over-committed one.
-// Karpenter works out DaemonSet overhead on its own, so there is no
-// daemonsetReserve.
+// Without a reserve k3s starves and the node goes NotReady under load.
+// Karpenter accounts for DaemonSets itself.
 var (
 	DefaultReservedCPU    = resource.MustParse("700m")
 	DefaultReservedMemory = resource.MustParse("1536Mi")
@@ -89,24 +76,21 @@ func (s *ExternalNodeClassSpec) ReservedResources() corev1.ResourceList {
 	return out
 }
 
-// RentFrom is one account in one region. Machine types are not listed here:
-// they are the NodePool's `node.kubernetes.io/instance-type` requirement.
+// RentFrom is one account in one region. Machine types come from the
+// NodePool's `node.kubernetes.io/instance-type` requirement.
 type RentFrom struct {
-	// Account names a ProviderAccount. An account may be listed once per
-	// region.
+	// Account names a ProviderAccount, once per region.
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=253
 	Account string `json:"account"`
 
-	// Region in the provider's own spelling: a Vultr region id such as
-	// "ewr", an OVH region name such as "GRA11". Machine types, images and
-	// stock all differ per region. On nodes it is the standard
-	// topology.kubernetes.io/zone label.
+	// Region in the provider's spelling ("ewr" for Vultr, "GRA11" for OVH).
+	// On nodes it is the topology.kubernetes.io/zone label.
 	// +kubebuilder:validation:Pattern=`^[A-Za-z0-9-]{2,16}$`
 	Region string `json:"region"`
 
-	// Image picks the operating system by substring match against the
-	// provider's list for the region. Defaults to "Ubuntu 24.04".
+	// Image is matched by substring against the provider's images.
+	// Defaults to "Ubuntu 24.04".
 	// +kubebuilder:validation:MinLength=1
 	// +optional
 	Image *string `json:"image,omitempty"`

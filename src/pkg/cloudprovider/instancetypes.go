@@ -22,40 +22,29 @@ import (
 
 const gpuResource corev1.ResourceName = "nvidia.com/gpu"
 
-// The hub's policy, not the flavor's: MAX_PODS_PER_MACHINE in the Python
-// operator.
+// maxPodsPerMachine is the hub's policy, not the flavor's.
 const maxPodsPerMachine = 50
 
-// A flavor that just refused to launch is offered as unavailable for a while.
-// Karpenter core does not remember a failed launch: it drops the NodeClaim
-// and asks again, and without this it would pick the same flavor every time.
-//
-// How long grows with every refusal in a row at the same place: 3 minutes,
-// then 9, 27, 81 and so on. One refusal is usually a moment's shortage; the
-// sixth is a flavor that does not work there, and asking every 3 minutes
-// costs a failed launch each time.
+// A flavor that refused to launch is offered as unavailable for a while, or
+// Karpenter would pick it again every time. The wait triples with each refusal
+// in a row at the same place: 3m, 9m, 27m...
 const (
 	soldOutFirst = 3 * time.Minute
 	soldOutGrow  = 3
-	// "No stock" is the provider answering honestly, and stock comes back at
-	// any moment: by default it is asked for again a minute later, every
-	// time. Zero is no wait at all, which is an attempt every few seconds.
+	// Stock can come back any moment, so "no stock" waits at most a minute.
 	DefaultStockLimit = time.Minute
-	// A flavor that is accepted and then fails to build, or is refused for
-	// a reason someone has to read, can be left alone for a day.
+	// Failed builds and other refusals need a human; wait up to a day.
 	DefaultFaultLimit = 24 * time.Hour
 )
 
 type strike struct {
-	// why is the last refusal in a few words, for whoever is waiting.
-	why   string
+	why   string // last refusal, in a few words
 	count int
 	last  time.Time
 	wait  time.Duration
 }
 
-// soldOut remembers which (account, region, flavor) recently refused to
-// launch, and how many times in a row.
+// soldOut tracks recent launch refusals per (account, region, flavor).
 type soldOut struct {
 	mu      sync.Mutex
 	until   map[string]time.Time
@@ -67,9 +56,8 @@ func newSoldOut() *soldOut {
 	return &soldOut{until: map[string]time.Time{}, strikes: map[string]strike{}, now: time.Now}
 }
 
-// mark records a refusal and returns how long the flavor is avoided for,
-// never longer than limit. With no limit nothing is recorded. why is the
-// refusal in a few words.
+// mark records a refusal and returns how long the flavor is avoided, capped
+// at limit. A zero limit records nothing.
 func (s *soldOut) mark(account, region, flavor string, limit time.Duration, why string) time.Duration {
 	if limit <= 0 {
 		return 0
@@ -79,8 +67,7 @@ func (s *soldOut) mark(account, region, flavor string, limit time.Duration, why 
 	key := account + "/" + region + "/" + flavor
 	now := s.now()
 	previous, ok := s.strikes[key]
-	// A refusal long after the last one starts over: it was tried again in
-	// between only if it was wanted, and nobody knows what happened since.
+	// A refusal long after the previous one starts the count over.
 	if ok && now.Sub(previous.last) > 3*previous.wait {
 		previous = strike{}
 	}
@@ -96,7 +83,7 @@ func (s *soldOut) mark(account, region, flavor string, limit time.Duration, why 
 	return wait
 }
 
-// rented forgets the refusals: the flavor works there.
+// rented forgets the refusals of a flavor that just launched.
 func (s *soldOut) rented(account, region, flavor string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -117,24 +104,22 @@ func (s *soldOut) has(account, region, flavor string) bool {
 	return ok
 }
 
-// why is the last refusal of the flavor there, in a few words.
+// why is the flavor's last refusal there.
 func (s *soldOut) why(account, region, flavor string) string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.strikes[account+"/"+region+"/"+flavor].why
 }
 
-// The reasons a machine type cannot be rented, as shown on the pool and pod.
+// Why a machine type cannot be rented, as shown on the pool and pod.
 const (
 	whyNoStock = "out of stock"
-	// The provider would rent it, but not to this account: a quota or a
-	// spending limit. Waiting does not help; asking the provider does.
+	// A quota or spending limit: waiting won't help, asking the provider will.
 	whyLimit   = "account limit reached"
 	whyRefused = "refused recently"
 )
 
-// whyCapacity tells an account's limit from the provider having none. Both
-// are retried the same way, but only one of them passes by itself.
+// whyCapacity tells an account limit from the provider being out of stock.
 func whyCapacity(refusal error) string {
 	text := strings.ToLower(refusal.Error())
 	if strings.Contains(text, "limit") || strings.Contains(text, "quota") {
@@ -152,11 +137,9 @@ type shape struct {
 	accounts  []string
 }
 
-// instanceTypesFor is everything nodeClass can rent, in Karpenter's terms.
-//
-// Karpenter keys instance types by name alone, so a flavor sold in several
-// places is ONE instance type with an offering per account and region. Each
-// offering has its own price and its own stock.
+// instanceTypesFor is everything nodeClass can rent. Instance types are keyed
+// by name, so a flavor sold in several places is one type with an offering
+// (price, stock) per account and region.
 func (c *CloudProvider) instanceTypesFor(ctx context.Context, nodeClass *v1alpha1.ExternalNodeClass) ([]*cloudprovider.InstanceType, error) {
 	places, _ := c.placesFor(ctx, nodeClass)
 	reserved := nodeClass.Spec.ReservedResources()
@@ -175,17 +158,14 @@ func (c *CloudProvider) instanceTypesFor(ctx context.Context, nodeClass *v1alpha
 				s = &shape{flavor: f}
 				shapes[f.Name] = s
 			} else if s.flavor.CPU != f.CPU || s.flavor.MemoryBytes != f.MemoryBytes || s.flavor.GPUs != f.GPUs {
-				// One name, two machines: Karpenter could only plan with one
-				// of them, and would be wrong about the other.
+				// Same name, different machine: Karpenter can plan for only one.
 				log.FromContext(ctx).V(1).Info("a flavor name means a different machine here; not offering it from this place",
 					"flavor", f.Name, "account", pl.account, "region", pl.Region)
 				continue
 			}
 			s.offerings = append(s.offerings, &cloudprovider.Offering{
 				Requirements: scheduling.NewRequirements(
-					// The region is the zone: neither provider has anything
-					// finer here, and the standard label lets a pod or
-					// NodePool choose a region the usual way.
+					// Region as zone, so the standard label selects it.
 					scheduling.NewRequirement(corev1.LabelTopologyZone, corev1.NodeSelectorOpIn, pl.Region),
 					scheduling.NewRequirement(v1.CapacityTypeLabelKey, corev1.NodeSelectorOpIn, v1.CapacityTypeOnDemand),
 					scheduling.NewRequirement(ProviderLabel, corev1.NodeSelectorOpIn, pl.provider.Type()),
@@ -206,7 +186,7 @@ func (c *CloudProvider) instanceTypesFor(ctx context.Context, nodeClass *v1alpha
 		log.FromContext(ctx).Error(err, "reading flavors; renting from the other places only")
 	}
 
-	// Map order would reshuffle equal prices between calls.
+	// Sorted, so equal prices don't reshuffle between calls.
 	names := make([]string, 0, len(shapes))
 	for name := range shapes {
 		names = append(names, name)

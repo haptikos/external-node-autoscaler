@@ -26,44 +26,40 @@ the only human action is changing the replica count. The long waits — renting
 and booting the machine, and waiting out the idle timer — are cut from the
 recording; everything else runs in real time.
 
-The recordings were made with the Python operator this repo started with.
-Karpenter has since replaced it; what you see is the same, except that a node
-is now named after its NodeClaim (`cpu-dryrun-zlnwl`, not `external-vultr-7d50`).
-
 ### 1. A Pending pod becomes a rented machine
 
-`cpu-demand` is scaled to 1. Every node in the hub is wrong for
-it, so the pod sits **Pending** — which is the demand signal. Karpenter
-measures what the pod actually asked for, picks a machine type big enough, and
-a box is rented from Vultr. It boots, installs k3s, peers over Liqo, and joins the cluster
-as `external-vultr-7d50`, a node that did not exist a minute earlier. The pod
-schedules onto it.
+The GPU pool's ExternalNodeClass `gpu` can rent from two places: OVH in GRA11
+and Vultr in Frankfurt. `vllm` is scaled to 1. Nothing in the hub has a GPU, so
+the pod sits **Pending** — which is the demand signal. Karpenter nominates a
+NodeClaim for it. At first neither place has stock (the pod's events say so),
+so it keeps asking until one does, and an OVH A10 (`a10-45`) is rented. It boots, installs k3s
+and the NVIDIA stack, peers over Liqo, and the pod is reflected onto it as
+`gpu-cd8tr`, a node that did not exist a few minutes earlier. The controller's
+log tells the same story: peered, node tied to its NodeClaim, registered.
 
-<img width="1200" height="675" alt="A Pending pod triggers a rented machine that joins the cluster as a node" src="https://github.com/user-attachments/assets/8567a2f4-ee20-4a05-9344-bb35eaf8c42e" />
+<img width="1200" height="675" alt="A Pending pod triggers a rented machine that joins the cluster as a node" src="https://github.com/user-attachments/assets/c78a5fbc-ccb2-448e-879b-a285646a0028" />
 
 <details>
 <summary><b>2. Logs and a shell, as if the pod were local</b></summary>
 
 The container is running on a box in another cloud, and nothing about working
-with it says so. `kubectl logs` streams from it, and a shell drops straight into
-the container — both from the hub, through the same commands you would use for a
-pod on a local node.
+with it says so. Its logs stream from the hub until vLLM reports the model
+loaded, and a shell drops straight into the container, where `nvidia-smi` shows
+the rented A10 — both through the same commands you would use for a pod on a
+local node.
 
-<img width="1200" height="675" alt="Streaming logs and opening a shell into the remote pod from the hub" src="https://github.com/user-attachments/assets/6f100552-c23f-4e20-8f7f-dc1982e2add1" />
+<img width="1200" height="675" alt="Streaming logs and opening a shell into the remote pod from the hub" src="https://github.com/user-attachments/assets/19d33bc6-2873-40e8-9e51-229790500572" />
 
 </details>
 
 <details>
 <summary><b>3. A GPU pod serving real traffic from the rented box</b></summary>
 
-The same loop with a GPU pool: the pod is vLLM, the rented machine is an OVH A10
-box, and `provision.sh` installs the NVIDIA driver, container toolkit and device
-plugin before the node ever reports `Ready`. Once the model is loaded, a request
-goes in through the cluster's AWS load balancer and comes back answered — served
-by a GPU in another cloud, through the Liqo tunnel, with nothing in the request
-path aware of it.
+A chat completion request goes in through the cluster's AWS load balancer and
+comes back answered — served by a GPU in another cloud, through the Liqo
+tunnel, with nothing in the request path aware of it.
 
-<img width="800" height="500" alt="A chat completion request served by vLLM running on the rented GPU machine" src="https://github.com/user-attachments/assets/4ff8d095-b316-44e0-aa89-73095b0d84ed" />
+<img width="1200" height="675" alt="A chat completion request served by vLLM running on the rented GPU machine" src="https://github.com/user-attachments/assets/96a365a8-3a76-46fc-b882-158ec0a495ce" />
 
 </details>
 
@@ -73,10 +69,10 @@ path aware of it.
 The deployment is scaled to 0. The node is not released immediately —
 Karpenter waits for it to stay empty for the pool's `consolidateAfter`, and
 only a pod that is not a DaemonSet counts as work. When the timer runs out the
-peering is torn down, the machine is deleted at the provider, and the node
-disappears from the cluster.
+peering is torn down, the machine is deleted at the provider, the NodeClaim
+count drops to 0, and the node disappears from the cluster.
 
-<img width="1200" height="675" alt="The idle machine is released and the node disappears from the cluster" src="https://github.com/user-attachments/assets/d7f856ff-1255-4fe7-be75-d40cfafd29cf" />
+<img width="1200" height="675" alt="The idle machine is released and the node disappears from the cluster" src="https://github.com/user-attachments/assets/c0b2f012-8eb5-4841-b421-ccb4a5f39aac" />
 
 </details>
 

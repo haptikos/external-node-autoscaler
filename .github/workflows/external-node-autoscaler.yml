@@ -1,4 +1,4 @@
-# Test, build and release src.
+# Test, build and release src/, then publish its chart.
 name: external-node-autoscaler
 
 on:
@@ -24,41 +24,42 @@ concurrency:
   group: external-node-autoscaler-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
-defaults:
-  run:
-    working-directory: src
-
 env:
+  # MUST be the paths this workflow triggers on: next-version.sh reads only
+  # commits that touch them.
   RELEASE_PATHS: 'src .github/workflows/external-node-autoscaler.yml'
   IMAGE: ghcr.io/${{ github.repository }}
+  # go.mod asks for a newer Go than the runner image carries; `auto` makes the
+  # preinstalled toolchain fetch exactly the version go.mod names.
+  GOTOOLCHAIN: auto
 
 jobs:
   test:
     runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: src
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
-        with:
-          python-version: '3.12'
-          cache: pip
-          cache-dependency-path: |
-            src/requirements.txt
-            src/autoscaler/providers/*/requirements.txt
+      - name: Vet
+        run: go vet ./...
 
-      - name: Install dependencies
+      - name: Test
+        run: go test ./...
+
+      # The CRDs in the chart and the deep copies are generated from the Go
+      # types. A type edited without `make generate` would ship a CRD that
+      # rejects, or silently drops, the new field.
+      - name: Generated files are current
         run: |
           set -eu
-          pip install --upgrade pip
-          pip install -r requirements.txt
-          for f in autoscaler/providers/*/requirements.txt; do
-            [ -e "$f" ] || continue
-            echo "installing provider deps from $f"
-            pip install -r "$f"
-          done
-
-      - name: Run tests
-        run: python -m unittest discover -s tests -t tests -v
+          make generate
+          if ! git diff --quiet -- . ../charts/external-node-autoscaler/crds; then
+            git diff --stat -- . ../charts/external-node-autoscaler/crds
+            echo "generated files are stale: run 'make generate' in src/ and commit" >&2
+            exit 1
+          fi
 
   build:
     if: github.event_name == 'pull_request'
@@ -92,14 +93,14 @@ jobs:
         with:
           fetch-depth: 0   # the version comes from the tag history
 
+      # The autoscaler-v* tag line the Python operator started (0.1.0)
+      # continues here: same image, same name, now built on Karpenter.
       - name: Compute next version
         id: version
-        working-directory: .
         run: |
           set -euo pipefail
           .github/scripts/next-version.sh autoscaler '${{ inputs.bump }}' \
             $RELEASE_PATHS | tee -a "$GITHUB_OUTPUT"
-
 
       - uses: docker/setup-buildx-action@37fe631027851001ddb9b187196cc803df7f5f0e # v4.3.0
 
@@ -155,22 +156,17 @@ jobs:
             echo "${IMAGE}:${VERSION}"
             echo '```'
             echo
-            echo "Deploy with:"
-            echo
-            echo '```'
-            echo "helm upgrade --install external-node-autoscaler charts/ \\"
-            echo "  --set-string image.repository=${IMAGE} \\"
-            echo "  --set-string image.tag=${VERSION}"
-            echo '```'
+            echo "The chart that installs it is released next to this, as"
+            echo "\`chart v…\`. Karpenter's own CRDs are not in that chart; see"
+            echo "\`src/README.md\`, \"Use\"."
             echo
             echo "### Changes"
             echo
-            # Scoped to the operator: this release says nothing about a chart or
-            # terraform change that rode the same push.
+            # Scoped to the controller: this release says nothing about a chart
+            # or terraform change that rode the same push.
             git log --no-merges --pretty='- %s (%h)' $range -- $RELEASE_PATHS || true
           } > notes.md
           gh release create "$TAG" --title "external-node-autoscaler $VERSION" --notes-file notes.md
-        working-directory: .
 
   publish-chart:
     needs: release

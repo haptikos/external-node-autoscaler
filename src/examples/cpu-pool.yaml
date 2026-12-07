@@ -1,0 +1,58 @@
+# A CPU pool on Vultr Shared CPU plans: the cheapest thing that boots k3s.
+# Named and labelled `cpu-dryrun`, which is the pool the experiment's
+# `make test-cpu` workload selects.
+#
+# Needs the ProviderAccount `vultr` from accounts.yaml.
+apiVersion: byon.haptikos.io/v1alpha1
+kind: ExternalNodeClass
+metadata:
+  name: vultr-cpu
+spec:
+  rentFrom:
+    - account: vultr
+      region: ewr
+  gpu: false
+---
+apiVersion: karpenter.sh/v1
+kind: NodePool
+metadata:
+  name: cpu-dryrun
+spec:
+  template:
+    metadata:
+      labels:
+        byon/pool: cpu-dryrun
+        # Liqo's webhook adds a REQUIRED node affinity on this label to every
+        # pod in a namespace offloaded with the Remote strategy. Without it
+        # here Karpenter finds no pool for those pods and never scales.
+        liqo.io/type: virtual-node
+    spec:
+      nodeClassRef:
+        group: byon.haptikos.io
+        kind: ExternalNodeClass
+        name: vultr-cpu
+      taints:
+        - key: byon/pool
+          value: cpu-dryrun
+          effect: NoSchedule
+        # Every Liqo virtual node carries this. Declared here so Karpenter's
+        # simulation knows a pod without the toleration cannot land, instead
+        # of renting a machine for it.
+        - key: virtual-node.liqo.io/not-allowed
+          value: "true"
+          effect: NoExecute
+      requirements:
+        # Which machine types this pool may rent. Karpenter picks the cheapest
+        # one that fits the pending pods.
+        - key: node.kubernetes.io/instance-type
+          operator: In
+          values: [vc2-2c-4gb, vc2-4c-8gb]
+      # Do not replace machines on a timer.
+      expireAfter: Never
+  disruption:
+    # Return a machine once nothing but DaemonSets has run on it for this long.
+    consolidationPolicy: WhenEmpty
+    consolidateAfter: 5m
+  # The pool's ceiling, in total CPUs across its machines.
+  limits:
+    cpu: "8"

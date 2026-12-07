@@ -1,0 +1,59 @@
+# The CPU pool of cpu-pool.yaml, rented at OVH instead of Vultr: the cheap way
+# to prove the OVH path before paying for a GPU there.
+#
+# The NodePool has the same name and labels as the Vultr one on purpose, so
+# the experiment's `make test-cpu` workload selects it unchanged. Applying
+# this replaces that pool; apply cpu-pool.yaml again to go back.
+#
+# Needs the ProviderAccount `ovh` from accounts.yaml.
+apiVersion: byon.haptikos.io/v1alpha1
+kind: ExternalNodeClass
+metadata:
+  name: ovh-cpu
+spec:
+  rentFrom:
+    - account: ovh
+      region: GRA11
+    # A second region of the same account is one more entry. The pool then
+    # rents wherever the machine type is cheapest and in stock; a pod can
+    # still pin one with a nodeSelector on topology.kubernetes.io/zone.
+    # - account: ovh
+    #   region: SBG5
+  gpu: false
+---
+apiVersion: karpenter.sh/v1
+kind: NodePool
+metadata:
+  name: cpu-dryrun
+spec:
+  template:
+    metadata:
+      labels:
+        byon/pool: cpu-dryrun
+        liqo.io/type: virtual-node
+    spec:
+      nodeClassRef:
+        group: byon.haptikos.io
+        kind: ExternalNodeClass
+        name: ovh-cpu
+      taints:
+        - key: byon/pool
+          value: cpu-dryrun
+          effect: NoSchedule
+        - key: virtual-node.liqo.io/not-allowed
+          value: "true"
+          effect: NoExecute
+      requirements:
+        # 2 vCPU / 8 GB. Not every region sells every flavor; the OVH
+        # console's "create instance" page lists a region's. d2-4 is cheaper
+        # and is left out on purpose: on the test project it is accepted and
+        # then fails to build in GRA11, every time.
+        - key: node.kubernetes.io/instance-type
+          operator: In
+          values: [b3-8]
+      expireAfter: Never
+  disruption:
+    consolidationPolicy: WhenEmpty
+    consolidateAfter: 5m
+  limits:
+    cpu: "8"

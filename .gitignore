@@ -1,17 +1,16 @@
-# Python bytecode. `src/__pycache__` was committed once,
-# from running the operator or the validator locally; this stops the next one.
-__pycache__/
-*.py[cod]
+# --- the controller (src/) -----------------------------------
 
-# Local test virtualenv, created on demand by `make test`. The operator's
-# dependencies (kubernetes, pyyaml, each provider's client) are not worth
-# installing into a global interpreter to run a unit suite.
-.venv/
+# `make build` output. Also in src/.gitignore, for whoever works there.
+src/bin/
+# `helm package` output, when a chart is packaged by hand the way CI does it.
+/build/
+*.tgz
 
-# --- from the experiment harness -------------------------------------------
+# --- the experiment harness -------------------------------------------------
 # Path-agnostic on purpose, so they apply wherever the harness sits.
 
-# Terraform
+# Terraform. The lock file (.terraform.lock.hcl) is NOT ignored: it pins the
+# provider versions and belongs in the repo.
 .terraform/
 *.tfstate
 *.tfstate.*
@@ -19,10 +18,15 @@ __pycache__/
 terraform.tfvars
 crash.log
 
-# Local, environment-specific chart values (never secret, but never shared)
+# The test hub's ProviderAccounts.
+**/accounts.local.yaml
+# Other local, environment-specific values.
 **/values.local.yaml
 
-# Kubeconfigs — the K3s one in particular is a credential
+# Kubeconfigs. The K3s one in particular is a credential.
 k3s.yaml
 *.kubeconfig
 kubeconfig
+
+# --- local tooling ----------------------------------------------------------
+.DS_Store

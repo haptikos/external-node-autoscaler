@@ -1,0 +1,102 @@
+# One CPU pool renting from two providers and two regions of one of them.
+# A test of the rentFrom list more than a pool to keep: three pods, one per
+# place, each pinned a different way.
+#
+# Needs both ProviderAccounts from accounts.yaml, and the `inference`
+# namespace offloaded by Liqo (the experiment's `make test-cpu` sets that up).
+# Rents THREE machines. Remove everything with:
+#   kubectl delete -f multi-pool.yaml
+apiVersion: byon.haptikos.io/v1alpha1
+kind: ExternalNodeClass
+metadata:
+  name: multi
+spec:
+  rentFrom:
+    - account: ovh
+      region: GRA11
+    - account: ovh
+      region: SBG5
+    - account: vultr
+      region: ewr
+---
+apiVersion: karpenter.sh/v1
+kind: NodePool
+metadata:
+  name: multi
+spec:
+  template:
+    metadata:
+      labels:
+        byon/pool: multi
+        liqo.io/type: virtual-node
+    spec:
+      nodeClassRef:
+        group: byon.haptikos.io
+        kind: ExternalNodeClass
+        name: multi
+      taints:
+        - key: byon/pool
+          value: multi
+          effect: NoSchedule
+        - key: virtual-node.liqo.io/not-allowed
+          value: "true"
+          effect: NoExecute
+      requirements:
+        - key: node.kubernetes.io/instance-type
+          operator: In
+          values: [b3-8, vc2-2c-4gb]
+      expireAfter: Never
+  disruption:
+    consolidationPolicy: WhenEmpty
+    consolidateAfter: 2m
+  limits:
+    cpu: "6"
+---
+# No preference: lands wherever the cheapest machine that fits is in stock.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: multi-anywhere
+  namespace: inference
+spec:
+  nodeSelector: {byon/pool: multi}
+  tolerations:
+    - {key: byon/pool, operator: Exists}
+    - {key: virtual-node.liqo.io/not-allowed, operator: Exists, effect: NoExecute}
+  containers:
+    - name: pause
+      image: registry.k8s.io/pause:3.10
+      # More than half a machine, so no two of these share one.
+      resources: {requests: {cpu: "1", memory: 1Gi}}
+---
+# Pinned to a region, the standard way.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: multi-sbg5
+  namespace: inference
+spec:
+  nodeSelector: {byon/pool: multi, topology.kubernetes.io/zone: SBG5}
+  tolerations:
+    - {key: byon/pool, operator: Exists}
+    - {key: virtual-node.liqo.io/not-allowed, operator: Exists, effect: NoExecute}
+  containers:
+    - name: pause
+      image: registry.k8s.io/pause:3.10
+      resources: {requests: {cpu: "1", memory: 1Gi}}
+---
+# Pinned to a provider and a region of it.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: multi-ovh-gra11
+  namespace: inference
+spec:
+  nodeSelector: {byon/pool: multi, byon.haptikos.io/provider: ovh, topology.kubernetes.io/zone: GRA11}
+  tolerations:
+    - {key: byon/pool, operator: Exists}
+    - {key: virtual-node.liqo.io/not-allowed, operator: Exists, effect: NoExecute}
+  containers:
+    - name: pause
+      image: registry.k8s.io/pause:3.10
+      resources: {requests: {cpu: "1", memory: 1Gi}}

@@ -1,15 +1,15 @@
-# Lint, render and publish charts/ as an OCI chart in GHCR.
+# Lint, render and publish charts/external-node-autoscaler as an OCI chart in GHCR.
 name: external-node-autoscaler-chart
 
 on:
   push:
     branches: [main]
     paths:
-      - 'charts/**'
+      - 'charts/external-node-autoscaler/**'
       - '.github/workflows/chart.yml'
   pull_request:
     paths:
-      - 'charts/**'
+      - 'charts/external-node-autoscaler/**'
       - '.github/workflows/chart.yml'
   workflow_call:
     inputs:
@@ -31,7 +31,7 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
-  RELEASE_PATHS: 'charts .github/workflows/chart.yml'
+  RELEASE_PATHS: 'charts/external-node-autoscaler .github/workflows/chart.yml'
   IMAGE: ghcr.io/${{ github.repository }}
   CHART_REGISTRY: oci://ghcr.io/${{ github.repository }}/charts
   HELM_VERSION: v3.16.4
@@ -46,18 +46,18 @@ jobs:
           version: ${{ env.HELM_VERSION }}
 
       - name: Lint
-        run: helm lint charts/ --set-string image.repository=example.invalid/x
+        run: helm lint charts/external-node-autoscaler --set-string image.repository=example.invalid/x --set-string config.clusterName=ci
 
       - name: Render
         run: |
           set -eu
           render() {
             echo "--- helm template $*"
-            helm template ea charts/ --set-string image.repository=example.invalid/x "$@" >/dev/null
+            helm template ke charts/external-node-autoscaler --set-string image.repository=example.invalid/x --set-string config.clusterName=ci "$@" >/dev/null
           }
           render
           render --set rbac.create=false --set serviceAccount.create=false
-          render --set config.drain=true
+          render --set-string config.featureGates=StaticCapacity=true
           render --set-string fullnameOverride=custom-name
           echo "all renders clean"
 
@@ -104,8 +104,9 @@ jobs:
           APP_VERSION_INPUT: ${{ inputs.app-version }}
         run: |
           set -euo pipefail
-          # Scoped to charts/, so an operator-only `feat:` does not bump the
-          # chart's minor — and a chart-only one does not bump the operator's.
+          # Scoped to the chart, so a controller-only `feat:` does not bump the
+          # chart's minor — and a chart-only one does not bump the controller's.
+          # Continues the chart-v* tag line the Python operator's chart started.
           .github/scripts/next-version.sh chart '${{ inputs.bump }}' \
             $RELEASE_PATHS | tee -a "$GITHUB_OUTPUT"
 
@@ -133,7 +134,7 @@ jobs:
         run: |
           set -eu
           rm -rf build && mkdir -p build
-          cp -R charts build/external-node-autoscaler
+          cp -R charts/external-node-autoscaler build/external-node-autoscaler
           python3 - "build/external-node-autoscaler/values.yaml" <<'PY'
           import os, re, sys
 
@@ -143,12 +144,12 @@ jobs:
           text = open(path).read()
 
           note = (
-              "  # Stamped by CI when this chart was packaged: the operator image\n"
-              "  # built from the same release. Installing from a git checkout instead\n"
-              "  # leaves these empty and `make autoscaler` injects the GHCR URL.\n"
+              "  # Stamped by CI when this chart was packaged: the controller image\n"
+              "  # built from the same release. In a git checkout these are empty and\n"
+              "  # you build the image from src/Dockerfile yourself.\n"
           )
           subs = [
-              (r'^  # Published by CI to .*\n  # so you normally do not edit this\.\n', note),
+              (r'^  # Built from src/Dockerfile\. Required\.\n', note),
               (r'^  repository: ""$', f"  repository: {image}"),
               (r'^  tag: latest$', f'  tag: "{app}"'),
           ]
@@ -164,7 +165,7 @@ jobs:
           helm package build/external-node-autoscaler \
             --version "$VERSION" --app-version "$APP" --destination build
 
-          helm template ea "build/external-node-autoscaler-$VERSION.tgz" >/dev/null
+          helm template ke "build/external-node-autoscaler-$VERSION.tgz" --set-string config.clusterName=ci >/dev/null
           echo "tgz=build/external-node-autoscaler-$VERSION.tgz" >> "$GITHUB_OUTPUT"
 
       - name: Push to GHCR
@@ -190,20 +191,24 @@ jobs:
 
           [ "$PREV" = none ] && range="" || range="chart-v$PREV..HEAD"
           {
-            echo "Chart \`$VERSION\`, defaulting to operator image \`$APP\`."
+            echo "Chart \`$VERSION\`, defaulting to controller image \`$APP\`."
             echo
             echo '```'
             echo "helm install external-node-autoscaler \\"
-            echo "  ${CHART_REGISTRY}/external-node-autoscaler --version ${VERSION}"
+            echo "  ${CHART_REGISTRY}/external-node-autoscaler --version ${VERSION} \\"
+            echo "  --namespace external-node-autoscaler --create-namespace"
             echo '```'
+            echo
+            echo "Karpenter's own CRDs are not in the chart and must be there first;"
+            echo "see \`src/README.md\`, \"Use\"."
             echo
             echo "### Changes"
             echo
             git log --no-merges --pretty='- %s (%h)' $range -- $RELEASE_PATHS || true
           } > chart-notes.md
           # Type FIRST. GitHub's release sidebar truncates from the right, so
-          # titles that both start with the repo name collapse to an identical
-          # "external-node-auto..." and the chart and the image become
+          # titles that both start with the same name collapse to an identical
+          # "external-node-au..." and the chart and the image become
           # indistinguishable in the list.
           gh release create "$TAG" --title "chart v$VERSION - external-node-autoscaler" \
             --notes-file chart-notes.md

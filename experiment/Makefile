@@ -343,6 +343,7 @@ next-steps: ## Print the manual steps that remain
 	@echo "        --from-literal=OVH_APPLICATION_KEY=... \\"
 	@echo "        --from-literal=OVH_APPLICATION_SECRET=... \\"
 	@echo "        --from-literal=OVH_CONSUMER_KEY=..."
+	@echo "    Hetzner: export HCLOUD_TOKEN=... && make hetzner-account hetzner-pool"
 	@echo ""
 	@echo " 2. THE ACCOUNTS that name them (edit a copy first; accounts.local.yaml"
 	@echo "    is gitignored):"
@@ -473,6 +474,74 @@ tf-destroy: ## terraform destroy
 	@echo "== terraform destroy =="
 	@[ -d "$(TF_DIR)/.terraform" ] || $(TF_INIT)
 	$(TF) destroy -auto-approve -input=false
+
+################################################################################
+# hetzner
+################################################################################
+#
+# The CPU test at Hetzner Cloud:
+#   export HCLOUD_TOKEN=...      Read & Write token of the Cloud project
+#   make hetzner-types           what HETZNER_LOCATION sells, cheapest first
+#   make hetzner-account         Secret + ProviderAccount `hetzner`, waits for Ready
+#   make hetzner-pool            pool cpu-dryrun in HETZNER_LOCATION, waits for Ready
+#   make test-cpu                rents one machine
+#   make test-cleanup
+#   make hetzner-servers         what Hetzner still has for this cluster: must be empty
+
+HETZNER_LOCATION ?= hel1
+HETZNER_POOL     ?= $(AUTOSCALER_DIR)/examples/hetzner-cpu-pool.yaml
+HETZNER_API      ?= https://api.hetzner.cloud/v1
+
+define need_hcloud_token
+[ -n "$${HCLOUD_TOKEN:-}" ] || { echo "export HCLOUD_TOKEN=<Read & Write API token of the Hetzner Cloud project>"; exit 1; }
+endef
+
+.PHONY: hetzner-types
+hetzner-types: ## List x86 server types sold in HETZNER_LOCATION (default hel1), cheapest first. Needs HCLOUD_TOKEN
+	@$(need_hcloud_token)
+	@command -v jq >/dev/null || { echo "needs jq"; exit 1; }
+	@# Under 50 types exist, so one page is all of them.
+	@curl -fsS -H "Authorization: Bearer $$HCLOUD_TOKEN" "$(HETZNER_API)/server_types?per_page=50" \
+	  | jq -r --arg loc "$(HETZNER_LOCATION)" ' \
+	      .server_types[] | select(.architecture == "x86") | . as $$t \
+	      | (.prices[] | select(.location == $$loc)) as $$p \
+	      | [$$t.name, $$t.cores, $$t.memory, $$p.price_hourly.net, (if $$t.deprecation then "deprecated" else "" end)] \
+	      | @tsv' \
+	  | sort -t$$'\t' -k4,4g \
+	  | { printf 'TYPE\tCPU\tGB\tEUR/h(net)\tNOTE\n'; cat; } | column -t -s$$'\t'
+	@echo ""
+	@echo "The pool's instance-type list ($(HETZNER_POOL)) should name 2 vCPU types from here."
+
+.PHONY: hetzner-account
+hetzner-account: hub-context ## Store HCLOUD_TOKEN as Secret hetzner-creds, create ProviderAccount hetzner, wait for Ready
+	@$(need_hcloud_token)
+	@kubectl -n $(AUTOSCALER_NS) create secret generic hetzner-creds \
+	  --from-literal=HCLOUD_TOKEN="$$HCLOUD_TOKEN" --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+	@printf '%s\n' \
+	  'apiVersion: byon.haptikos.io/v1alpha1' \
+	  'kind: ProviderAccount' \
+	  'metadata: {name: hetzner}' \
+	  'spec: {type: hetzner, credentialsSecret: hetzner-creds}' \
+	  | kubectl apply -f -
+	@kubectl wait provideraccount/hetzner --for=condition=Ready --timeout=120s \
+	  || { kubectl get provideraccount hetzner -o wide; exit 1; }
+
+.PHONY: hetzner-pool
+hetzner-pool: hub-context ## Apply the Hetzner CPU pool (replaces cpu-dryrun) in HETZNER_LOCATION, wait for its NodeClass
+	sed 's/region: hel1$$/region: $(HETZNER_LOCATION)/' $(HETZNER_POOL) | kubectl apply -f -
+	@kubectl wait externalnodeclass/hetzner-cpu --for=condition=Ready --timeout=120s \
+	  || { kubectl describe externalnodeclass hetzner-cpu | tail -20; exit 1; }
+	kubectl get externalnodeclasses,nodepools
+
+.PHONY: hetzner-servers
+hetzner-servers: ## Ask Hetzner directly which of this cluster's servers exist (what bills). Needs HCLOUD_TOKEN
+	@$(need_hcloud_token)
+	@cluster="$(call tf_out,cluster_name)"; \
+	[ -n "$$cluster" ] || { $(call tf_explain,cluster_name); }; \
+	curl -fsS -G -H "Authorization: Bearer $$HCLOUD_TOKEN" "$(HETZNER_API)/servers" \
+	  --data-urlencode "label_selector=byon.haptikos.io/cluster==$$cluster" \
+	  | jq -r '.servers[] | [.id, .name, .server_type.name, (.location.name // .datacenter.location.name), .status, (.public_net.ipv4.ip // "-"), .created] | @tsv' \
+	  | { printf 'ID\tNAME\tTYPE\tLOC\tSTATUS\tIPV4\tCREATED\n'; cat; } | column -t -s$$'\t'
 
 ################################################################################
 # tests

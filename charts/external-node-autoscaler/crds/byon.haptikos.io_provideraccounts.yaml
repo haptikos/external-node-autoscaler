@@ -66,6 +66,7 @@ spec:
                   CredentialsSecret names a Secret in the controller's namespace.
                   vultr: the key VULTR_API_KEY.
                   ovh: OVH_APPLICATION_KEY, OVH_APPLICATION_SECRET, OVH_CONSUMER_KEY.
+                  hetzner: HCLOUD_TOKEN, a Read & Write token of one Cloud project.
                   Read on use; no restart needed.
                 minLength: 1
                 type: string
@@ -97,6 +98,7 @@ spec:
                 enum:
                 - vultr
                 - ovh
+                - hetzner
                 type: string
             required:
             - credentialsSecret

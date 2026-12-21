@@ -74,6 +74,8 @@ spec:
               value: {{ .Values.config.noStockMaxWait | quote }}
             - name: FAILED_MAX_WAIT
               value: {{ .Values.config.failedMaxWait | quote }}
+            - name: HUB_CLEANUP_ERROR_AFTER
+              value: {{ .Values.config.hubCleanupErrorAfter | quote }}
             - name: LOG_LEVEL
               value: {{ .Values.config.logLevel | quote }}
             - name: METRICS_PORT

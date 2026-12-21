@@ -79,6 +79,8 @@ func setup(t *testing.T) *env {
 	provider := New(kube, kube, accounts.Static{"vultr": vultr.NewRenter(vultr.New(api.URL, "test-token", "hub"))}, nil, Config{
 		Namespace: "external-node-autoscaler", LiqoVersion: "v1.2.0", HubEgressIPs: []string{"203.0.113.10"},
 		StockLimit: stockLimit,
+		// Negative: the default.
+		HubCleanupErrorAfter: -1,
 	})
 	return &env{api: api, provider: provider, kube: kube}
 }

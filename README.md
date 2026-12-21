@@ -319,8 +319,9 @@ What is not there:
   machines when a NodeClass changes.
 - Nothing here is production-hardened: no alerting, no cost controls beyond a
   NodePool's `limits`, and a burst of many machines at once is untested.
-- Two providers, OVH and Vultr. Both work; neither is exhaustively exercised,
-  and no GPU has been rented at Vultr.
+- Three providers: OVH, Vultr and Hetzner Cloud. OVH and Vultr work;
+  neither is exhaustively exercised, and no GPU has been rented at Vultr.
+  Hetzner has only run against a stand-in API, and sells no GPUs.
 - Liqo is pinned to v1.2.0 and must match on both sides. Karpenter is pinned
   to v1.15.1.
 

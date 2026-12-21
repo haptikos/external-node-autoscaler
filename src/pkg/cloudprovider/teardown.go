@@ -34,6 +34,10 @@ type Peering interface {
 // leaked; well above the gap between renting and Karpenter recording it.
 const leakGrace = 10 * time.Minute
 
+// DefaultHubCleanupErrorAfter is Config.HubCleanupErrorAfter unless set. Seen
+// live, a cleanup takes about 5 seconds.
+const DefaultHubCleanupErrorAfter = 2 * time.Minute
+
 // unpeering is one graceful unpeer in flight.
 type unpeering struct {
 	done chan struct{}
@@ -61,9 +65,19 @@ func (c *CloudProvider) Delete(ctx context.Context, nodeClaim *v1.NodeClaim) err
 				return cleanErr
 			}
 			if !clean {
-				return fmt.Errorf("machine %s is gone, but its peering is still being removed from the hub", name)
+				// Usually seconds: Liqo's own finalizers. Waiting is not an
+				// error (nil makes Karpenter look again in 5s, quietly) until
+				// it has gone on long enough to need a person.
+				waited := c.sweepingFor(name)
+				if waited < c.cfg.HubCleanupErrorAfter {
+					logger.V(1).Info("machine released; waiting for its peering to leave the hub", "waited", waited.Round(time.Second).String())
+					return nil
+				}
+				return fmt.Errorf("machine %s is gone, but its peering has not left the hub after %s; kubectl get foreignclusters and the liqo-tenant-%s namespace show what holds it",
+					name, waited.Round(time.Second), name)
 			}
 		}
+		c.forgetSweeping(name)
 		c.forgetUnpeering(name)
 		c.forgetFailed(nodeClaim.Status.ProviderID)
 		return err
@@ -149,6 +163,25 @@ func (c *CloudProvider) forgetUnpeering(name string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	delete(c.unpeerings, name)
+}
+
+// sweepingFor is how long the machine's hub cleanup has been unfinished,
+// starting the clock on the first call. In memory: a restart starts it over.
+func (c *CloudProvider) sweepingFor(name string) time.Duration {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	since, ok := c.sweeping[name]
+	if !ok {
+		since = c.now()
+		c.sweeping[name] = since
+	}
+	return c.now().Sub(since)
+}
+
+func (c *CloudProvider) forgetSweeping(name string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	delete(c.sweeping, name)
 }
 
 func (c *CloudProvider) forgetFailed(id string) {

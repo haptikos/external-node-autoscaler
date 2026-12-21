@@ -79,7 +79,7 @@ type CreateInput struct {
 
 // Provider is one account at one cloud.
 type Provider interface {
-	// Type is the kind of provider ("vultr", "ovh").
+	// Type is the kind of provider ("vultr", "ovh", "hetzner").
 	Type() string
 	// Identity names the real account without revealing credentials. Two
 	// Providers with one identity would take each other's machines.

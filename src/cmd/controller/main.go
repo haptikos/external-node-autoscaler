@@ -89,6 +89,8 @@ func main() {
 		// Max avoidance after "no stock" and after other failures.
 		StockLimit: lo.Must(time.ParseDuration(env("NO_STOCK_MAX_WAIT", byon.DefaultStockLimit.String()))),
 		FaultLimit: lo.Must(time.ParseDuration(env("FAILED_MAX_WAIT", byon.DefaultFaultLimit.String()))),
+		// How long a hub cleanup may take before it is logged as an error.
+		HubCleanupErrorAfter: lo.Must(time.ParseDuration(env("HUB_CLEANUP_ERROR_AFTER", byon.DefaultHubCleanupErrorAfter.String()))),
 		// Space or comma separated; empty admits any source.
 		HubEgressIPs: strings.FieldsFunc(os.Getenv("HUB_EGRESS_IPS"), func(r rune) bool { return r == ',' || r == ' ' }),
 	})

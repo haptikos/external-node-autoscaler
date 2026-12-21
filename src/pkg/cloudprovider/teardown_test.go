@@ -239,8 +239,10 @@ func TestAGoneMachineIsNotReportedGoneUntilTheHubIsClean(t *testing.T) {
 	e.api.Remove("inst-1")
 	peering.dirtyFor = 2
 	for i := 0; i < 2; i++ {
-		if err := e.provider.Delete(ctx, nc); err == nil || cloudprovider.IsNodeClaimNotFoundError(err) {
-			t.Fatalf("call %d: err = %v, want a retryable error", i, err)
+		// Waiting is nil, not an error: Karpenter calls again in 5s without
+		// logging a "Reconciler error" for what is a normal few seconds.
+		if err := e.provider.Delete(ctx, nc); err != nil {
+			t.Fatalf("call %d: err = %v, want nil while the hub is cleaned", i, err)
 		}
 	}
 	if err := e.provider.Delete(ctx, nc); !cloudprovider.IsNodeClaimNotFoundError(err) {
@@ -248,6 +250,56 @@ func TestAGoneMachineIsNotReportedGoneUntilTheHubIsClean(t *testing.T) {
 	}
 	if got := strings.Count(peering.log(), "sweep:"); got != 3 {
 		t.Errorf("%d sweeps, want one per call", got)
+	}
+}
+
+// A cleanup that never finishes must not stay quiet: past
+// HubCleanupErrorAfter it is an error again, naming how long and where to
+// look. Once clean, it ends.
+func TestAStuckHubCleanupBecomesAnErrorAfterAWhile(t *testing.T) {
+	e, peering, nc := rented(t)
+	now := time.Date(2026, 12, 21, 18, 0, 0, 0, time.UTC)
+	e.provider.now = func() time.Time { return now }
+	e.api.Remove("inst-1")
+	peering.dirtyFor = 1000
+	// Not the default, so the setting is what decides.
+	e.provider.cfg.HubCleanupErrorAfter = 5 * time.Minute
+
+	if err := e.provider.Delete(ctx, nc); err != nil {
+		t.Fatalf("first wait: err = %v, want nil", err)
+	}
+	now = now.Add(5*time.Minute - time.Second)
+	if err := e.provider.Delete(ctx, nc); err != nil {
+		t.Fatalf("just inside patience: err = %v, want nil", err)
+	}
+	now = now.Add(2 * time.Second)
+	err := e.provider.Delete(ctx, nc)
+	if err == nil || cloudprovider.IsNodeClaimNotFoundError(err) {
+		t.Fatalf("past patience: err = %v, want an error", err)
+	}
+	for _, want := range []string{nc.Name, "5m1s", "foreignclusters"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("%q does not mention %q", err, want)
+		}
+	}
+
+	peering.dirtyFor = 0
+	if err := e.provider.Delete(ctx, nc); !cloudprovider.IsNodeClaimNotFoundError(err) {
+		t.Fatalf("once clean: err = %v, want NodeClaimNotFoundError", err)
+	}
+	// The clock is per teardown: nothing is left behind for a reused name.
+	if got := e.provider.sweepingFor(nc.Name); got != 0 {
+		t.Errorf("a new teardown of the same name starts at %v, want 0", got)
+	}
+}
+
+func TestHubCleanupErrorAfterZeroReportsAtOnce(t *testing.T) {
+	e, peering, nc := rented(t)
+	e.api.Remove("inst-1")
+	peering.dirtyFor = 1
+	e.provider.cfg.HubCleanupErrorAfter = 0
+	if err := e.provider.Delete(ctx, nc); err == nil || cloudprovider.IsNodeClaimNotFoundError(err) {
+		t.Errorf("err = %v, want an error on the first wait", err)
 	}
 }
 

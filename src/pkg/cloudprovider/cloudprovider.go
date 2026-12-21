@@ -69,6 +69,10 @@ type Config struct {
 	// means the default; StockLimit 0 means never avoid.
 	StockLimit time.Duration
 	FaultLimit time.Duration
+	// HubCleanupErrorAfter is how long a released machine's peering may take
+	// to leave the hub before that is reported as an error; the cleanup goes
+	// on either way. 0 reports at once, negative means the default.
+	HubCleanupErrorAfter time.Duration
 	// Events, when set, reports unrentable machine types on NodePools.
 	Events events.Recorder
 }
@@ -98,6 +102,9 @@ type CloudProvider struct {
 	unrentable map[string]string
 	// podsTold is when a NodePool's waiting pods were last given an event.
 	podsTold map[string]time.Time
+	// sweeping is when each released machine's hub cleanup was first found
+	// unfinished, so a stuck one can be told from a slow one.
+	sweeping map[string]time.Time
 	now      func() time.Time
 }
 
@@ -108,8 +115,11 @@ func New(kubeClient client.Client, secrets client.Reader, source accounts.Source
 	if cfg.FaultLimit <= 0 {
 		cfg.FaultLimit = DefaultFaultLimit
 	}
+	if cfg.HubCleanupErrorAfter < 0 {
+		cfg.HubCleanupErrorAfter = DefaultHubCleanupErrorAfter
+	}
 	return &CloudProvider{kubeClient: kubeClient, secrets: secrets, accounts: source, peering: peering, cfg: cfg,
-		soldOut: newSoldOut(), unpeerings: map[string]*unpeering{}, failed: map[string]bool{}, unrentable: map[string]string{}, podsTold: map[string]time.Time{}, now: time.Now}
+		soldOut: newSoldOut(), unpeerings: map[string]*unpeering{}, failed: map[string]bool{}, unrentable: map[string]string{}, podsTold: map[string]time.Time{}, sweeping: map[string]time.Time{}, now: time.Now}
 }
 
 // place is one rentFrom entry with its account resolved.

@@ -12,6 +12,9 @@
 #     --from-literal=OVH_APPLICATION_SECRET=... \
 #     --from-literal=OVH_CONSUMER_KEY=...
 #
+#   kubectl -n external-node-autoscaler create secret generic hetzner-creds \
+#     --from-literal=HCLOUD_TOKEN=...
+#
 # The Secret is read when used: create or replace it at any time, with no
 # restart. `kubectl get provideraccounts` shows whether the provider accepts
 # the keys, and why not.
@@ -39,3 +42,14 @@ spec:
     endpoint: ovh-eu
     # The 32 character id under the project's name in the OVH console.
     project: REPLACE_WITH_PROJECT_ID
+---
+apiVersion: byon.haptikos.io/v1alpha1
+kind: ProviderAccount
+metadata:
+  name: hetzner
+spec:
+  type: hetzner
+  # A Read & Write API token, made under Security > API tokens in the Cloud
+  # project. A token belongs to one project; a second project is a second
+  # account.
+  credentialsSecret: hetzner-creds

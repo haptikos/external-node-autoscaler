@@ -6,19 +6,20 @@ only how a machine is made. It replaced the Python operator this repo
 started with; how, and what each live run showed, is in
 [`../docs/karpenter-migration-plan.md`](../docs/karpenter-migration-plan.md).
 
-**What is here:** two providers, Vultr and OVH, behind one interface; any
-number of accounts at each; one NodePool can rent across accounts and regions
-on price and fall through when one is sold out or refuses; GPU pools. Not yet:
+**What is here:** three providers, Vultr, OVH and Hetzner Cloud, behind one
+interface; any number of accounts at each; one NodePool can rent across
+accounts and regions on price and fall through when one is sold out or refuses; GPU pools. Not yet:
 custom images, extra user data, volumes, and replacing machines when a
 NodeClass changes (Step 6 of the plan).
 
 **What has run for real,** on an EKS hub with real Liqo: the whole life of a
-CPU machine at Vultr and at OVH and of a GPU machine at OVH; one pool renting
+CPU machine at Vultr, OVH and Hetzner and of a GPU machine at OVH; one pool renting
 from OVH in two regions and Vultr at once; waiting for stock; switching to
-OVH when Vultr refused; deleting a machine before it joined; running beside
-AWS's Karpenter. **What has not:** a GPU machine at Vultr, repair of a machine
-that dies after joining, a burst of many machines, and two accounts of the
-same provider, which has only run against stand-in APIs.
+OVH when Vultr refused; five machines at once at Hetzner; deleting a machine before it joined; running beside
+AWS's Karpenter. **What has not:** a GPU machine at Vultr, a pool that
+mixes Hetzner with another provider, repair of a machine that dies after
+joining, a burst of more than five machines, and two accounts of the same
+provider, which has only run against stand-in APIs.
 
 ```
 cmd/controller/              main: Karpenter's controllers + ours
@@ -33,6 +34,7 @@ pkg/liqo/                    runs liqoctl; probes a machine; cleans the hub afte
 pkg/providers/               the contract every provider implements
 pkg/providers/vultr/         the Vultr API: catalog, rent, list, release
 pkg/providers/ovh/           the same for OVH Public Cloud
+pkg/providers/hetzner/       the same for Hetzner Cloud
 pkg/providers/*/fake/        stand-in APIs for tests
 pkg/pki/                     per-machine certificate authorities
 pkg/bootstrap/               cloud-init user data, and provision.sh
@@ -82,8 +84,8 @@ namespace, that holds the keys:
 
 | Field | Meaning |
 | --- | --- |
-| `spec.type` | `vultr` or `ovh` |
-| `spec.credentialsSecret` | Secret with `VULTR_API_KEY`, or with `OVH_APPLICATION_KEY`, `OVH_APPLICATION_SECRET` and `OVH_CONSUMER_KEY` |
+| `spec.type` | `vultr`, `ovh` or `hetzner` |
+| `spec.credentialsSecret` | Secret with `VULTR_API_KEY`; or with `OVH_APPLICATION_KEY`, `OVH_APPLICATION_SECRET` and `OVH_CONSUMER_KEY`; or with `HCLOUD_TOKEN`, a Read & Write API token of one Hetzner Cloud project |
 | `spec.ovh.endpoint` | Which OVH API: `ovh-eu` (default), `ovh-ca`, `ovh-us`. Not a region |
 | `spec.ovh.project` | The Public Cloud project id. Required for `ovh` |
 | `spec.ovh.subsidiary` | Which OVH price list (`FR`, `CA`, ...). Defaults to the endpoint's own |
@@ -93,8 +95,8 @@ namespace, that holds the keys:
 - **`kubectl get provideraccounts -o wide`** shows whether the provider
   accepts the keys, and the reason when it does not. An OVH consumer key must
   have been validated once in a browser; a fresh one fails like a wrong one.
-- **One object per real account.** A second object with the same Vultr key or
-  the same OVH project is refused, and says which one it duplicates.
+- **One object per real account.** A second object with the same Vultr key, the
+  same OVH project or the same Hetzner token is refused, and says which one it duplicates.
 - **An account cannot be deleted while this cluster's machines are rented
   from it.** It waits, and says how many. If the keys no longer work it
   cannot tell and keeps waiting; removing its finalizer by hand then means
@@ -104,12 +106,13 @@ namespace, that holds the keys:
 
 | Chart value | Meaning |
 | --- | --- |
-| `config.clusterName` | Mark on every machine: a tag at Vultr, a name prefix at OVH. Only machines carrying it are ever listed or deleted. Clusters sharing an account must differ, it must not change while machines exist, and it must not contain `--` |
+| `config.clusterName` | Mark on every machine: a tag at Vultr, a name prefix at OVH, the label `byon.haptikos.io/cluster` at Hetzner. Only machines carrying it are ever listed or deleted. Clusters sharing an account must differ, it must not change while machines exist, and it must not contain `--`. For Hetzner it must also be a valid label value (at most 63 characters of letters, digits, `-`, `_`, `.`) |
 | `config.liqoVersion` | Liqo version each machine installs. Must match the hub and the image |
 | `config.liqoNamespace` | Where Liqo is installed, on the hub and on every machine |
 | `config.peerTimeout` | How long one `liqoctl peer` may take. Boot time plus this must fit in Karpenter's 15 minutes |
 | `config.noStockMaxWait` | Longest a machine type is avoided in one account and region after "no stock". Default `1m`; `0` asks on every attempt |
 | `config.failedMaxWait` | The same after a failed build or a refusal with a reason. Default `24h` |
+| `config.hubCleanupErrorAfter` | How long a released machine's peering may take to leave the hub before the controller logs an error. The cleanup is retried before and after. Default `2m`; `0` logs from the first retry |
 | `config.hubEgressIps` | Space separated. When set, the only sources a machine admits to its k3s API and WireGuard ports |
 
 ## How a machine becomes a node
@@ -179,7 +182,7 @@ A pool is two objects.
 | Field | Meaning |
 | --- | --- |
 | `spec.rentFrom[].account` | A ProviderAccount's name. Required |
-| `spec.rentFrom[].region` | Region in the provider's spelling: `ewr` at Vultr, `GRA11` at OVH. Required |
+| `spec.rentFrom[].region` | Region in the provider's spelling: `ewr` at Vultr, `GRA11` at OVH, `fsn1` at Hetzner. Required |
 | `spec.rentFrom[].image` | Operating system by name match in that region. Default `Ubuntu 24.04` |
 | `spec.gpu` | Install the NVIDIA stack. Default `false` |
 | `spec.reserved.cpu` | CPU each machine keeps for k3s and Liqo. Default `700m` |
@@ -198,13 +201,14 @@ tell (an account that is not usable, a region the provider sells nothing in,
 an image name that matches nothing) is reported on the object within a minute, and the NodePool will not
 launch until it is fixed: `kubectl describe externalnodeclass <name>`.
 
-Machine types are Vultr plan ids and OVH flavor names in the NodePool's
+Machine types are Vultr plan ids, OVH flavor names and Hetzner server type
+names (`cx22`, `cpx31`, `ccx13`...) in the NodePool's
 `node.kubernetes.io/instance-type` requirement. Karpenter rents the cheapest
 one that fits the pending pods and falls back to the next when there is no
 stock. A GPU machine is only offered with its GPU when `spec.gpu` is true.
 
 Every machine carries three labels a NodePool or a pod can require:
-`byon.haptikos.io/provider` (`vultr` or `ovh`), `byon.haptikos.io/account`
+`byon.haptikos.io/provider` (`vultr`, `ovh` or `hetzner`), `byon.haptikos.io/account`
 (the ProviderAccount's name) and its region as `topology.kubernetes.io/zone`.
 
 Removing a `rentFrom` entry does not strand its machines: they are still
@@ -250,9 +254,12 @@ ranked:
 - OVH: Windows flavors, and flavors with no hourly price in OVH's public
   catalog. A flavor OVH marks unavailable is offered and asked for like any
   other.
+- Hetzner: Arm (CAX) server types, since `provision.sh` installs amd64
+  binaries, and types past their deprecation date. Hetzner Cloud sells no GPU
+  types, so a GPU pool never rents there.
 
-Prices come from each provider: Vultr's plan list, and OVH's public catalog
-for the account's price list. They are compared as numbers, dollars against
+Prices come from each provider: Vultr's plan list, OVH's public catalog
+for the account's price list, and Hetzner's net hourly price per location. They are compared as numbers, dollars against
 euros, with no conversion.
 
 **NodePool** is Karpenter's own object: machine types, labels, taints, limits,

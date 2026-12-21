@@ -30,7 +30,7 @@ Makefile          create, destroy, and the test scenarios
 
   The Makefile derives that name for you and passes it to `terraform init`;
   export `CURRENT_AWS_ACC_ID` to override.
-- An account at OVH or Vultr, and its API keys. They go into the cluster as
+- An account at OVH, Vultr or Hetzner Cloud, and its API keys. They go into the cluster as
   Secrets after `make up`, which prints the commands; nothing secret is in
   this repo or in terraform.
 
@@ -63,6 +63,9 @@ kubectl get provideraccounts                           # READY must be True
 kubectl apply -f ../src/examples/ovh-cpu-pool.yaml
 kubectl apply -f ../src/examples/gpu-pool.yaml
 ```
+
+For a CPU pool at Hetzner instead: `export HCLOUD_TOKEN=...`, then
+`make hetzner-account hetzner-pool`.
 
 Accounts and their keys are objects in the cluster, not install settings:
 adding or fixing one needs no `make autoscaler` and no restart. See "Accounts"

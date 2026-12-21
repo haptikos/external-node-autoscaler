@@ -63,6 +63,22 @@ func content(t *testing.T, doc parsed, path string) (string, string) {
 	return "", ""
 }
 
+// Hetzner refuses user_data over 32 KiB, the smallest limit of any provider.
+// A machine with SSH keys and every option set is the largest document.
+func TestTheDocumentFitsTheSmallestUserDataLimit(t *testing.T) {
+	const limit = 32 * 1024
+	m := machine()
+	m.SSHPublicKeys = []string{
+		"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C7okWi0dh2l9GKJl one@example",
+		"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C7okWi0dh2l9GKJl two@example",
+	}
+	m.SSHAllowedFrom = []string{"198.51.100.0/24"}
+	raw, _ := build(t, m)
+	if len(raw) > limit {
+		t.Errorf("the cloud-config is %d bytes; Hetzner accepts at most %d", len(raw), limit)
+	}
+}
+
 func TestItStartsWithTheCloudConfigMarker(t *testing.T) {
 	raw, _ := build(t, machine())
 	if !strings.HasPrefix(raw, "#cloud-config\n") {

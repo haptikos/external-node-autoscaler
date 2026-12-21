@@ -84,7 +84,8 @@ type RentFrom struct {
 	// +kubebuilder:validation:MaxLength=253
 	Account string `json:"account"`
 
-	// Region in the provider's spelling ("ewr" for Vultr, "GRA11" for OVH).
+	// Region in the provider's spelling ("ewr" for Vultr, "GRA11" for OVH,
+	// "fsn1" for Hetzner).
 	// On nodes it is the topology.kubernetes.io/zone label.
 	// +kubebuilder:validation:Pattern=`^[A-Za-z0-9-]{2,16}$`
 	Region string `json:"region"`

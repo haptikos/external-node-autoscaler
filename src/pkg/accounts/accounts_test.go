@@ -145,4 +145,13 @@ func TestTheRealFactoriesNameAMissingKey(t *testing.T) {
 	if err != nil || p.Type() != v1alpha1.TypeOVH || p.Identity() != "ovh:ovh-eu/0123" {
 		t.Errorf("ovh: provider = %v, err = %v", p, err)
 	}
+	hetznerAccount := account("h", "s", 0)
+	hetznerAccount.Spec.Type = v1alpha1.TypeHetzner
+	if _, err := factories[v1alpha1.TypeHetzner](hetznerAccount, map[string][]byte{}); err == nil || !strings.Contains(err.Error(), "HCLOUD_TOKEN") {
+		t.Errorf("hetzner: err = %v", err)
+	}
+	p, err = factories[v1alpha1.TypeHetzner](hetznerAccount, map[string][]byte{"HCLOUD_TOKEN": []byte("token\n")})
+	if err != nil || p.Type() != v1alpha1.TypeHetzner || !strings.HasPrefix(p.Identity(), "hetzner:") {
+		t.Errorf("hetzner: provider = %v, err = %v", p, err)
+	}
 }

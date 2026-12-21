@@ -41,9 +41,10 @@ replicas: 1
 config:
   # Separates this cluster's machines from any other cluster renting from the
   # same provider account: machines are marked with it (a tag at Vultr, a name
-  # prefix at OVH) and only machines carrying the mark are ever listed or
-  # deleted. Must not contain "--". Two clusters sharing an
-  # account MUST differ here, and it must not change while machines exist.
+  # prefix at OVH, a label at Hetzner) and only machines carrying the mark
+  # are ever listed or deleted. Must not contain "--", and for Hetzner must be
+  # a valid label value. Two clusters sharing an account MUST differ here, and
+  # it must not change while machines exist.
   #
   # REQUIRED, and there is no default on purpose: the cleanup releases marked
   # machines that have no NodeClaim, so two clusters installed with the same
@@ -74,6 +75,11 @@ config:
   # seconds. A provider listing a type as unavailable never stops an attempt.
   noStockMaxWait: 1m
   failedMaxWait: 24h
+  # After a machine is released, what Liqo left of it on the hub is removed,
+  # normally within seconds. Past this it is logged as an error, repeatedly,
+  # until it is gone. Nothing is given up: the cleanup is retried before and
+  # after. "0" logs an error from the first retry. A Go duration.
+  hubCleanupErrorAfter: 2m
   # debug | info | error
   logLevel: info
   # Karpenter's feature gates, as its own comma-separated string, e.g.

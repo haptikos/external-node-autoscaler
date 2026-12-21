@@ -6,8 +6,9 @@ import (
 )
 
 const (
-	TypeVultr = "vultr"
-	TypeOVH   = "ovh"
+	TypeVultr   = "vultr"
+	TypeOVH     = "ovh"
+	TypeHetzner = "hetzner"
 
 	// ConditionCredentialsValid: the provider accepted the credentials.
 	ConditionCredentialsValid = "CredentialsValid"
@@ -22,12 +23,13 @@ const (
 // +kubebuilder:validation:XValidation:rule="(self.type == 'ovh') == has(self.ovh)",message="spec.ovh is required for type ovh, and only allowed there"
 // +kubebuilder:validation:XValidation:rule="self.type == oldSelf.type",message="type cannot be changed; create another account"
 type ProviderAccountSpec struct {
-	// +kubebuilder:validation:Enum=vultr;ovh
+	// +kubebuilder:validation:Enum=vultr;ovh;hetzner
 	Type string `json:"type"`
 
 	// CredentialsSecret names a Secret in the controller's namespace.
 	// vultr: the key VULTR_API_KEY.
 	// ovh: OVH_APPLICATION_KEY, OVH_APPLICATION_SECRET, OVH_CONSUMER_KEY.
+	// hetzner: HCLOUD_TOKEN, a Read & Write token of one Cloud project.
 	// Read on use; no restart needed.
 	// +kubebuilder:validation:MinLength=1
 	CredentialsSecret string `json:"credentialsSecret"`

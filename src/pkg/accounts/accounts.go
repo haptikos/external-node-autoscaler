@@ -17,6 +17,7 @@ import (
 
 	"github.com/haptikos/external-node-autoscaler/src/pkg/apis/v1alpha1"
 	"github.com/haptikos/external-node-autoscaler/src/pkg/providers"
+	"github.com/haptikos/external-node-autoscaler/src/pkg/providers/hetzner"
 	"github.com/haptikos/external-node-autoscaler/src/pkg/providers/ovh"
 	"github.com/haptikos/external-node-autoscaler/src/pkg/providers/vultr"
 )
@@ -79,6 +80,13 @@ func Factories(clusterName string) map[string]Factory {
 				ApplicationSecret: value(secret, "OVH_APPLICATION_SECRET"),
 				ConsumerKey:       value(secret, "OVH_CONSUMER_KEY"),
 			})
+		},
+		v1alpha1.TypeHetzner: func(_ *v1alpha1.ProviderAccount, secret map[string][]byte) (providers.Provider, error) {
+			token := value(secret, "HCLOUD_TOKEN")
+			if token == "" {
+				return nil, fmt.Errorf("the Secret has no key HCLOUD_TOKEN")
+			}
+			return hetzner.New("", token, clusterName)
 		},
 	}
 }

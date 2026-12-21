@@ -13,9 +13,9 @@ a cluster member, so the hub does not bill you per attached node the way AWS EKS
 Hybrid Nodes does. You pay the machine's provider, and the control plane you were
 already paying for.
 
-> **This is a proof of concept.** It works end to end with two real providers —
-> OVH and Vultr — and has been run repeatedly against a live EKS cluster. It is
-> published to show the mechanism, not as a supported product, yet.
+> **This is a proof of concept.** It works end to end with three real providers
+> — OVH, Vultr and Hetzner — and has been run repeatedly against a live EKS
+> cluster. It is published to show the mechanism, not as a supported product, yet.
 
 
 ## Demo
@@ -129,7 +129,7 @@ Of the machine types a pool allows and the pending pods fit on, the
 **cheapest in stock** is rented, across every account and region the
 NodeClass lists. When a provider has none, or the account has hit a limit
 there, the next one is tried rather than stalling — which is the point of
-having two. While nothing can be rented the pod says why, in an event:
+having more than one. While nothing can be rented the pod says why, in an event:
 `Waiting for NodePool gpu, where nothing can be rented now: a10-45 (out of
 stock).`
 
@@ -247,7 +247,7 @@ hands you a container on someone else's kernel rather than a machine of your
 own, so k3s cannot run and the box can never join. The providers that work here
 are the ones renting plain VMs.
 
-## Why only two providers
+## Why only three providers
 
 Adding a provider is a small, well-bounded job, in four places:
 
@@ -262,10 +262,10 @@ Adding a provider is a small, well-bounded job, in four places:
 Nothing else in the controller or the chart changes. With an LLM it is a few
 hours of work. What the provider itself has to offer is the list above:
 cloud-init, a public address, and a way to mark an instance as this
-cluster's (a tag, or a name).
+cluster's (a tag, a label, or a name).
 
 What is *not* cheap is getting an account with GPU capacity actually approved
-and enough credit to test against. That, not the code, is why there are two.
+and enough credit to test against. That, not the code, is why there are three.
 
 See [`src/pkg/providers/providers.go`](src/pkg/providers/providers.go)
 for what a provider has to implement.
@@ -306,9 +306,9 @@ nothing behind but a Secret that is deleted with its NodeClaim.
 
 ## Status and limits
 
-What has run on a live EKS hub: CPU machines at both providers and a GPU
-machine at OVH, from Pending pod to released machine; one pool across both
-providers and several regions; waiting for stock; switching provider when one
+What has run on a live EKS hub: CPU machines at all three providers and a GPU
+machine at OVH, from Pending pod to released machine; one pool across OVH and
+Vultr and several regions; five machines at once at Hetzner; waiting for stock; switching provider when one
 refuses; running beside AWS's Karpenter.
 [`docs/karpenter-migration-plan.md`](docs/karpenter-migration-plan.md) has the
 dated notes, including what has not been tried.
@@ -318,10 +318,8 @@ What is not there:
 - Custom images, extra user data, volumes at the provider, and replacing
   machines when a NodeClass changes.
 - Nothing here is production-hardened: no alerting, no cost controls beyond a
-  NodePool's `limits`, and a burst of many machines at once is untested.
-- Three providers: OVH, Vultr and Hetzner Cloud. OVH and Vultr work;
-  neither is exhaustively exercised, and no GPU has been rented at Vultr.
-  Hetzner has only run against a stand-in API, and sells no GPUs.
+  NodePool's `limits`, and a burst of more than five machines at once is
+  untested.
 - Liqo is pinned to v1.2.0 and must match on both sides. Karpenter is pinned
   to v1.15.1.
 

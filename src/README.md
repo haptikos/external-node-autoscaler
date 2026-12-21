@@ -6,20 +6,20 @@ only how a machine is made. It replaced the Python operator this repo
 started with; how, and what each live run showed, is in
 [`../docs/karpenter-migration-plan.md`](../docs/karpenter-migration-plan.md).
 
-**What is here:** three providers, Vultr, OVH and Hetzner Cloud, behind one interface; any
-number of accounts at each; one NodePool can rent across accounts and regions
-on price and fall through when one is sold out or refuses; GPU pools. Not yet:
+**What is here:** three providers, Vultr, OVH and Hetzner Cloud, behind one
+interface; any number of accounts at each; one NodePool can rent across
+accounts and regions on price and fall through when one is sold out or refuses; GPU pools. Not yet:
 custom images, extra user data, volumes, and replacing machines when a
 NodeClass changes (Step 6 of the plan).
 
 **What has run for real,** on an EKS hub with real Liqo: the whole life of a
-CPU machine at Vultr and at OVH and of a GPU machine at OVH; one pool renting
+CPU machine at Vultr, OVH and Hetzner and of a GPU machine at OVH; one pool renting
 from OVH in two regions and Vultr at once; waiting for stock; switching to
-OVH when Vultr refused; deleting a machine before it joined; running beside
-AWS's Karpenter. **What has not:** anything at Hetzner, a GPU machine at
-Vultr, repair of a machine that dies after joining, a burst of many machines,
-and two accounts of the same provider; Hetzner and the last have only run
-against stand-in APIs.
+OVH when Vultr refused; five machines at once at Hetzner; deleting a machine before it joined; running beside
+AWS's Karpenter. **What has not:** a GPU machine at Vultr, a pool that
+mixes Hetzner with another provider, repair of a machine that dies after
+joining, a burst of more than five machines, and two accounts of the same
+provider, which has only run against stand-in APIs.
 
 ```
 cmd/controller/              main: Karpenter's controllers + ours
